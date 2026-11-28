@@ -83,23 +83,21 @@ def calc_atr(df, length):
 @st.cache_data(ttl=300)
 def fetch_yf_data(ticker, tf):
     yf_int = "1h" if tf == "4h" else tf
-    try:
-        df = yf.download(ticker, period="45d", interval=yf_int, progress=False)
-        if df.empty:
-            return pd.DataFrame()
-        if isinstance(df.columns, pd.MultiIndex):
-            df.columns = df.columns.get_level_values(0)
-        if df.index.tz is None:
-            df.index = df.index.tz_localize('UTC')
-        else:
-            df.index = df.index.tz_convert('UTC')
-        if tf == "4h":
-            df = df.resample('4h').agg({'Open': 'first', 'High': 'max', 'Low': 'min', 'Close': 'last', 'Volume': 'sum'}).dropna()
-        df = df.reset_index()
-        df.rename(columns={df.columns[0]: 'Open_time'}, inplace=True)
-        return df
-    except Exception:
+    df = yf.download(ticker, period="45d", interval=yf_int, progress=False)
+    if df is None or df.empty:
         return pd.DataFrame()
+    if isinstance(df.columns, pd.MultiIndex):
+        df.columns = df.columns.get_level_values(0)
+    if df.index.tz is None:
+        df.index = df.index.tz_localize('UTC')
+    else:
+        df.index = df.index.tz_convert('UTC')
+    if tf == "4h":
+        df = df.resample('4h').agg({'Open': 'first', 'High': 'max', 'Low': 'min', 'Close': 'last', 'Volume': 'sum'}).dropna()
+    df = df.reset_index()
+    first_col = df.columns[0]
+    df = df.rename(columns={first_col: 'Open_time'})
+    return df
 
 def format_price(p):
     return f"{p:.4f}" if p < 10 else f"{p:.2f}"
@@ -212,31 +210,33 @@ last_candle_str = ""
 
 with st.spinner("جاري تحديث البيانات..."):
     for ticker, name in HALAL_COINS.items():
-        df_k = fetch_yf_data(ticker, timeframe)
-        if df_k.empty:
-            failed_coins.append(name)
-            continue
-        if not last_candle_str and len(df_k) >= 2:
-            last_candle_str = df_k.iloc[-2]['Open_time'].strftime("%d-%m-%Y %H:%M UTC")
+        try:
+            df_k = fetch_yf_data(ticker, timeframe)
+            if df_k.empty:
+                failed_coins.append(name)
+                continue
+            if not last_candle_str and len(df_k) >= 2:
+                last_candle_str = df_k.iloc[-2]['Open_time'].strftime("%d-%m-%Y %H:%M UTC")
 
-        w, l, r_prof, f_prof, w_profs, sig = analyze_coin(df_k, name, int(min_buy_ratio), int(zone_lookback), int(atr_len), float(atr_mult), float(rr_ratio), month_start_utc)
-        tot_w += w
-        tot_l += l
-        tot_realized += r_prof
-        tot_floating += f_prof
-        for k in range(1, 6):
-            agg_weeks[k] += w_profs[k]
+            w, l, r_prof, f_prof, w_profs, sig = analyze_coin(df_k, name, int(min_buy_ratio), int(zone_lookback), int(atr_len), float(atr_mult), float(rr_ratio), month_start_utc)
+            tot_w += w
+            tot_l += l
+            tot_realized += r_prof
+            tot_floating += f_prof
+            for k in range(1, 6):
+                agg_weeks[k] += w_profs[k]
 
-        if sig:
-            live_signals.append(sig)
-            alert_key = f"{sig['coin']}_{sig['time']}_{sig['status']}"
-            if alert_key not in st.session_state.sent_alerts:
-                msg = f"🚨 *توصية شراء ({timeframe})*\n\n🪙 *العملة:* `{sig['coin']}`\n📌 *الحالة:* {sig['status']}\n💪 *ضغط الشراء:* {sig['buy_ratio']}%\n🔵 *الدخول:* `{format_price(sig['entry'])}`\n🟢 *الهدف (TP):* `{format_price(sig['tp'])}`\n🔴 *وقف الخسارة (SL):* `{format_price(sig['sl'])}`"
-                if send_telegram_msg(msg):
-                    st.session_state.sent_alerts.add(alert_key)
+            if sig:
+                live_signals.append(sig)
+                alert_key = f"{sig['coin']}_{sig['time']}_{sig['status']}"
+                if alert_key not in st.session_state.sent_alerts:
+                    msg = f"🚨 *توصية شراء ({timeframe})*\n\n🪙 *العملة:* `{sig['coin']}`\n📌 *الحالة:* {sig['status']}\n💪 *ضغط الشراء:* {sig['buy_ratio']}%\n🔵 *الدخول:* `{format_price(sig['entry'])}`\n🟢 *الهدف (TP):* `{format_price(sig['tp'])}`\n🔴 *وقف الخسارة (SL):* `{format_price(sig['sl'])}`"
+                    if send_telegram_msg(msg):
+                        st.session_state.sent_alerts.add(alert_key)
+        except Exception as e:
+            failed_coins.append(f"{name} ({e})")
 
 closed_trades = tot_w + tot_l
 win_rate = (tot_w / closed_trades * 100) if closed_trades > 0 else 0.0
 
 if tot_realized > 0.004:
-    m_color, m_bg, m_border = "#22c55e", "rgba(34, 197, 94, 0.14)", "#16a34a"
