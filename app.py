@@ -1,10 +1,10 @@
 import streamlit as st
-import requests
+import yfinance as yf
 import pandas as pd
 import numpy as np
 from datetime import datetime, timezone
 
-st.set_page_config(page_title="استراتيجية EMA 9 × VWAP — دعم ومقاومة", layout="centered")
+st.set_page_config(page_title="استراتيجية EMA 9 × VWAP — بيانات yfinance الحقيقية", layout="centered")
 
 st.markdown("""
 <style>
@@ -20,81 +20,66 @@ st.markdown("""
 </style>
 """, unsafe_allow_html=True)
 
-st.markdown("<h2 style='text-align: center;'>📈 استراتيجية EMA 9 × VWAP — سبوت أزواج USDT</h2>", unsafe_allow_html=True)
+st.markdown("<h2 style='text-align: center;'>📈 استراتيجية EMA 9 × VWAP — سبوت العملات الحلال</h2>", unsafe_allow_html=True)
 
-COINS = (
-    "SOL/USDT",
-    "SUI/USDT",
-    "HBAR/USDT",
-    "TIA/USDT",
-    "RENDER/USDT",
-    "FET/USDT",
-    "TAO/USDT",
-    "AVAX/USDT",
-    "NEAR/USDT"
-)
-
-def fetch_kucoin_candles(symbol, tf, start_sec):
-    k_sym = symbol.replace("/", "-")
-    k_tf = {"5m": "5min", "15m": "15min", "30m": "30min"}[tf]
-    step_sec = {"5m": 300, "15m": 900, "30m": 1800}[tf]
-    now_sec = int(datetime.now(timezone.utc).timestamp())
-    all_rows = []
-    cur_end = now_sec
-
-    for _ in range(8):
-        cur_start = max(start_sec, cur_end - (1400 * step_sec))
-        url = f"https://kucoin.com{k_tf}&symbol={k_sym}&startAt={cur_start}&endAt={cur_end}"
-        r = requests.get(url, timeout=10).json()
-        data = r.get("data", [])
-        if not data:
-            break
-        all_rows.extend(data)
-        cur_end = cur_start - 1
-        if cur_start <= start_sec:
-            break
-
-    if not all_rows:
-        return None
-    # KuCoin format: [time, open, close, high, low, volume, turnover]
-    arr = np.array(all_rows, dtype=float)
-    arr = arr[np.argsort(arr[:, 0])]
-    _, idx = np.unique(arr[:, 0], return_index=True)
-    arr = arr[idx]
-    times = pd.to_datetime(arr[:, 0], unit="s", utc=True)
-    o, c, h, l, v = arr[:, 1], arr[:, 2], arr[:, 3], arr[:, 4], arr[:, 5]
-    return times, o, h, l, c, v
+# ربط اسم الزوج المعروض برمزه الحقيقي الموثق في yfinance
+COINS_MAP = {
+    "SOL/USDT": "SOL-USD",
+    "SUI/USDT": "SUI20947-USD",
+    "HBAR/USDT": "HBAR-USD",
+    "TIA/USDT": "TIA22861-USD",
+    "RENDER/USDT": "RENDER-USD",
+    "FET/USDT": "FET-USD",
+    "TAO/USDT": "TAO22974-USD",
+    "AVAX/USDT": "AVAX-USD",
+    "NEAR/USDT": "NEAR-USD"
+}
 
 @st.cache_data(ttl=300, show_spinner=False)
-def get_usdt_data(coins, tf):
-    now = datetime.now(timezone.utc)
-    start_m = datetime(now.year, now.month, 1, tzinfo=timezone.utc)
-    start_sec = int(start_m.timestamp() - 86400 * 2)
+def get_yf_data(coins_map, tf):
+    tickers = list(coins_map.values())
+    rev_map = {v: k for k, v in coins_map.items()}
+    # جلب بيانات كافية لتغطية شهر نوفمبر بالكامل على فريمات 5m و 15m و 30m
+    period = "35d"
     out = {}
     errs = []
 
-    for sym in coins:
-        try:
-            res = fetch_kucoin_candles(sym, tf, start_sec)
-            if res is None or len(res[0]) < 30:
-                errs.append(sym)
-                continue
-            times, o, h, l, c, v = res
+    try:
+        raw = yf.download(tickers, period=period, interval=tf, group_by="ticker", progress=False, threads=True)
+        for yf_sym in tickers:
+            display_name = rev_map[yf_sym]
+            try:
+                df = raw[yf_sym].dropna() if len(tickers) > 1 else raw.dropna()
+                if len(df) < 30:
+                    errs.append(display_name)
+                    continue
+                if df.index.tzinfo is None:
+                    df.index = df.index.tz_localize("UTC")
 
-            # حساب VWAP اليومي
-            tp = (h + l + c) / 3.0
-            df_v = pd.DataFrame({"tp_v": tp * v, "v": v, "day": times.date})
-            vwap = (df_v.groupby("day")["tp_v"].cumsum() / df_v.groupby("day")["v"].cumsum().replace(0, np.nan)).to_numpy()
+                times = df.index
+                o = df["Open"].to_numpy(dtype=float)
+                h = df["High"].to_numpy(dtype=float)
+                l = df["Low"].to_numpy(dtype=float)
+                c = df["Close"].to_numpy(dtype=float)
+                v = df["Volume"].to_numpy(dtype=float)
 
-            # حساب ATR
-            pc = np.roll(c, 1)
-            pc[0] = c[0]
-            tr = np.maximum(h - l, np.maximum(np.abs(h - pc), np.abs(l - pc)))
-            atr = pd.Series(tr).rolling(14).mean().to_numpy()
+                # حساب VWAP اليومي (يتجدد كل يوم UTC)
+                tp = (h + l + c) / 3.0
+                df_v = pd.DataFrame({"tp_v": tp * v, "v": v, "day": times.date})
+                vwap = (df_v.groupby("day")["tp_v"].cumsum() / df_v.groupby("day")["v"].cumsum().replace(0, np.nan)).to_numpy()
 
-            out[sym] = (times, o, h, l, c, vwap, atr)
-        except Exception:
-            errs.append(sym)
+                # حساب ATR
+                pc = np.roll(c, 1)
+                pc[0] = c[0]
+                tr = np.maximum(h - l, np.maximum(np.abs(h - pc), np.abs(l - pc)))
+                atr = pd.Series(tr).rolling(14).mean().to_numpy()
+
+                out[display_name] = (times, o, h, l, c, vwap, atr)
+            except Exception:
+                errs.append(display_name)
+    except Exception:
+        errs = list(coins_map.keys())
+
     return out, errs
 
 def backtest_ema_vwap_sr(data, ema_len, sr_lookback):
@@ -170,15 +155,15 @@ if show_cfg:
     box.markdown("#### 🛠️ إعدادات استراتيجية EMA × VWAP (دعم ومقاومة)")
 
     c1, c2, c3 = box.columns(3)
-    ema_len = c1.number_input("رقم متوسط EMA", min_value=2, max_value=200, value=9, step=1, key="ema_sr_len")
-    tf = c2.selectbox("الفريم", ["5m", "15m", "30m"], index=1, key="tf_sr")
-    sr_lb = c3.number_input("شموع الدعم والمقاومة", min_value=10, max_value=200, value=30, step=5, key="sr_lb")
+    ema_len = c1.number_input("رقم متوسط EMA", min_value=2, max_value=200, value=9, step=1, key="ema_yf_len")
+    tf = c2.selectbox("الفريم", ["5m", "15m", "30m"], index=1, key="tf_yf")
+    sr_lb = c3.number_input("شموع الدعم والمقاومة", min_value=10, max_value=200, value=30, step=5, key="sr_yf_lb")
 else:
-    ema_len = st.session_state.get("ema_sr_len", 9)
-    tf = st.session_state.get("tf_sr", "15m")
-    sr_lb = st.session_state.get("sr_lb", 30)
+    ema_len = st.session_state.get("ema_yf_len", 9)
+    tf = st.session_state.get("tf_yf", "15m")
+    sr_lb = st.session_state.get("sr_yf_lb", 30)
 
-mdata, errs = get_usdt_data(COINS, tf)
+mdata, errs = get_yf_data(COINS_MAP, tf)
 tdf, open_pnl, open_count = backtest_ema_vwap_sr(mdata, ema_len, sr_lb)
 
 tot = tdf["pnl"].sum() if not tdf.empty else 0.0
@@ -227,4 +212,4 @@ if not tdf.empty:
 if errs:
     st.warning(f"تعذّر جلب: {', '.join(errs)}")
 
-st.caption(f"آخر تحديث: {datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M')} UTC • بيانات KuCoin Spot (USDT)")
+st.caption(f"آخر تحديث: {datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M')} UTC • بيانات yfinance الحقيقية")
