@@ -1,4 +1,5 @@
 import streamlit as st
+import yfinance as yf
 import pandas as pd
 import numpy as np
 import requests
@@ -6,8 +7,6 @@ import calendar
 from datetime import datetime, timezone
 
 st.set_page_config(page_title="ماسح ضغط الشراء والدعوم", layout="centered")
-
-# ضبط اتجاه الصفحة بالكامل من اليمين لليسار (RTL) مثل الصورة الثانية
 st.markdown("<style>.main .block-container { direction: rtl; text-align: right; }</style>", unsafe_allow_html=True)
 
 TRADE_AMOUNT = 100.0
@@ -30,12 +29,14 @@ def send_telegram_msg(text):
     except Exception:
         return False
 
-BINANCE_PAIRS = [
-    "BTCUSDT", "ETHUSDT", "SOLUSDT", "AVAXUSDT",
-    "NEARUSDT", "SUIUSDT", "APTUSDT", "INJUSDT",
-    "SEIUSDT", "TIAUSDT", "RENDERUSDT", "ARBUSDT",
-    "DOTUSDT", "LINKUSDT", "ADAUSDT", "HBARUSDT"
-]
+HALAL_COINS = {
+    "BTC-USD": "Bitcoin", "ETH-USD": "Ethereum", "SOL-USD": "Solana",
+    "AVAX-USD": "Avalanche", "NEAR-USD": "NEAR", "SUI20947-USD": "Sui",
+    "APT21794-USD": "Aptos", "INJ-USD": "Injective", "SEI-USD": "Sei",
+    "TIA22861-USD": "Celestia", "RENDER-USD": "Render", "ARB11841-USD": "Arbitrum",
+    "DOT-USD": "Polkadot", "LINK-USD": "Chainlink", "ADA-USD": "Cardano",
+    "HBAR-USD": "Hedera"
+}
 
 ARABIC_MONTHS = {
     1: "يناير", 2: "فبراير", 3: "مارس", 4: "أبريل",
@@ -80,19 +81,22 @@ def calc_atr(df, length):
     return tr.ewm(alpha=1.0 / length, adjust=False).mean()
 
 @st.cache_data(ttl=300)
-def fetch_binance_klines(symbol, tf):
-    url = "https://binance.com"
-    params = dict(symbol=symbol, interval=tf, limit=1000)
+def fetch_yf_data(ticker, tf):
+    yf_int = "1h" if tf == "4h" else tf
     try:
-        r = requests.get(url, params=params, timeout=10)
-        data = r.json()
-        if not isinstance(data, list) or len(data) == 0:
+        df = yf.download(ticker, period="45d", interval=yf_int, progress=False)
+        if df.empty:
             return pd.DataFrame()
-        cols = ['Open_time', 'Open', 'High', 'Low', 'Close', 'Volume', 'Close_time', 'QAV', 'Trades', 'TBBAV', 'TBQAV', 'Ignore']
-        df = pd.DataFrame(data, columns=cols)
-        for col in ['Open', 'High', 'Low', 'Close', 'Volume']:
-            df[col] = df[col].astype(float)
-        df['Open_time'] = pd.to_datetime(df['Open_time'], unit='ms', utc=True)
+        if isinstance(df.columns, pd.MultiIndex):
+            df.columns = df.columns.get_level_values(0)
+        if df.index.tz is None:
+            df.index = df.index.tz_localize('UTC')
+        else:
+            df.index = df.index.tz_convert('UTC')
+        if tf == "4h":
+            df = df.resample('4h').agg({'Open': 'first', 'High': 'max', 'Low': 'min', 'Close': 'last', 'Volume': 'sum'}).dropna()
+        df = df.reset_index()
+        df.rename(columns={df.columns[0]: 'Open_time'}, inplace=True)
         return df
     except Exception:
         return pd.DataFrame()
@@ -107,12 +111,12 @@ def format_usd(val):
         return f"-${abs(val):.2f}"
     return "$0.00"
 
-def analyze_coin(df, symbol, buy_req, lookback, a_len, a_m, rr, month_start):
+def analyze_coin(df, name, buy_req, lookback, a_len, a_m, rr, month_start):
     min_bars = max(lookback, a_len) + 5
     if len(df) < min_bars:
         return 0, 0, 0.0, 0.0, {1: 0.0, 2: 0.0, 3: 0.0, 4: 0.0, 5: 0.0}, None
 
-    df = df.copy().reset_index(drop=True)
+    df = df.copy()
     df['ATR'] = calc_atr(df, a_len)
     df['Vol_MA'] = df['Volume'].rolling(window=10).mean()
 
@@ -121,15 +125,15 @@ def analyze_coin(df, symbol, buy_req, lookback, a_len, a_m, rr, month_start):
         row = df.iloc[idx]
         if pd.isna(row['ATR']) or pd.isna(row['Vol_MA']):
             continue
-        c_range = row['High'] - row['Low']
-        buy_ratio = ((row['Close'] - row['Low']) / c_range * 100.0) if (c_range > 0 and row['Volume'] > 0) else 50.0
-        if (row['Close'] > row['Open']) and (buy_ratio >= buy_req) and (row['Volume'] >= row['Vol_MA'] * 0.8):
+        c_range = float(row['High']) - float(row['Low'])
+        buy_ratio = ((float(row['Close']) - float(row['Low'])) / c_range * 100.0) if (c_range > 0 and float(row['Volume']) > 0) else 50.0
+        if (float(row['Close']) > float(row['Open'])) and (buy_ratio >= buy_req) and (float(row['Volume']) >= float(row['Vol_MA']) * 0.8):
             end_pos = len(df) + idx
-            sup = np.min(df.iloc[end_pos - lookback : end_pos]['Low'].values)
-            if (row['Low'] <= sup * 1.005) and (row['Close'] >= sup):
-                sl_dist = row['ATR'] * a_m
+            sup = float(np.min(df.iloc[end_pos - lookback : end_pos]['Low'].values))
+            if (float(row['Low']) <= sup * 1.005) and (float(row['Close']) >= sup):
+                sl_dist = float(row['ATR']) * a_m
                 if sl_dist > 0:
-                    live_sig = dict(coin=symbol.replace("USDT", "/USDT"), status=status, is_closed=(idx == -2), buy_ratio=round(buy_ratio, 1), entry=row['Close'], sl=row['Close'] - sl_dist, tp=row['Close'] + (sl_dist * rr), time=str(row['Open_time']))
+                    live_sig = dict(coin=name, status=status, is_closed=(idx == -2), buy_ratio=round(buy_ratio, 1), entry=float(row['Close']), sl=float(row['Close']) - sl_dist, tp=float(row['Close']) + (sl_dist * rr), time=str(row['Open_time']))
                     break
 
     wins, losses = 0, 0
@@ -140,7 +144,7 @@ def analyze_coin(df, symbol, buy_req, lookback, a_len, a_m, rr, month_start):
     if len(month_indices) == 0:
         return 0, 0, 0.0, 0.0, wk_profits, live_sig
 
-    start_i = max(min_bars, int(month_indices))
+    start_i = max(min_bars, int(month_indices[0]))
     total_len = len(df)
     last_close_price = float(df.iloc[-1]['Close'])
 
@@ -151,12 +155,12 @@ def analyze_coin(df, symbol, buy_req, lookback, a_len, a_m, rr, month_start):
             i += 1
             continue
 
-        c_range = row['High'] - row['Low']
-        buy_ratio = ((row['Close'] - row['Low']) / c_range * 100.0) if (c_range > 0 and row['Volume'] > 0) else 50.0
+        c_range = float(row['High']) - float(row['Low'])
+        buy_ratio = ((float(row['Close']) - float(row['Low'])) / c_range * 100.0) if (c_range > 0 and float(row['Volume']) > 0) else 50.0
 
-        if (row['Close'] > row['Open']) and (buy_ratio >= buy_req) and (row['Volume'] >= row['Vol_MA'] * 0.8):
-            sup = np.min(df.iloc[i - lookback : i]['Low'].values)
-            if (row['Low'] <= sup * 1.005) and (row['Close'] >= sup):
+        if (float(row['Close']) > float(row['Open'])) and (buy_ratio >= buy_req) and (float(row['Volume']) >= float(row['Vol_MA']) * 0.8):
+            sup = float(np.min(df.iloc[i - lookback : i]['Low'].values))
+            if (float(row['Low']) <= sup * 1.005) and (float(row['Close']) >= sup):
                 entry = float(row['Close'])
                 sl_dist = float(row['ATR']) * a_m
                 if sl_dist > 0:
@@ -206,16 +210,16 @@ live_signals = []
 failed_coins = []
 last_candle_str = ""
 
-with st.spinner("جاري تحديث البيانات من باينانس..."):
-    for sym in BINANCE_PAIRS:
-        df_k = fetch_binance_klines(sym, timeframe)
+with st.spinner("جاري تحديث البيانات..."):
+    for ticker, name in HALAL_COINS.items():
+        df_k = fetch_yf_data(ticker, timeframe)
         if df_k.empty:
-            failed_coins.append(sym.replace("USDT", ""))
+            failed_coins.append(name)
             continue
         if not last_candle_str and len(df_k) >= 2:
             last_candle_str = df_k.iloc[-2]['Open_time'].strftime("%d-%m-%Y %H:%M UTC")
 
-        w, l, r_prof, f_prof, w_profs, sig = analyze_coin(df_k, sym, int(min_buy_ratio), int(zone_lookback), int(atr_len), float(atr_mult), float(rr_ratio), month_start_utc)
+        w, l, r_prof, f_prof, w_profs, sig = analyze_coin(df_k, name, int(min_buy_ratio), int(zone_lookback), int(atr_len), float(atr_mult), float(rr_ratio), month_start_utc)
         tot_w += w
         tot_l += l
         tot_realized += r_prof
@@ -227,7 +231,7 @@ with st.spinner("جاري تحديث البيانات من باينانس..."):
             live_signals.append(sig)
             alert_key = f"{sig['coin']}_{sig['time']}_{sig['status']}"
             if alert_key not in st.session_state.sent_alerts:
-                msg = f"🚨 *توصية شراء باينانس ({timeframe})*\n\n🪙 *العملة:* `{sig['coin']}`\n📌 *الحالة:* {sig['status']}\n💪 *ضغط الشراء:* {sig['buy_ratio']}%\n🔵 *الدخول:* `{format_price(sig['entry'])}`\n🟢 *الهدف (TP):* `{format_price(sig['tp'])}`\n🔴 *وقف الخسارة (SL):* `{format_price(sig['sl'])}`"
+                msg = f"🚨 *توصية شراء ({timeframe})*\n\n🪙 *العملة:* `{sig['coin']}`\n📌 *الحالة:* {sig['status']}\n💪 *ضغط الشراء:* {sig['buy_ratio']}%\n🔵 *الدخول:* `{format_price(sig['entry'])}`\n🟢 *الهدف (TP):* `{format_price(sig['tp'])}`\n🔴 *وقف الخسارة (SL):* `{format_price(sig['sl'])}`"
                 if send_telegram_msg(msg):
                     st.session_state.sent_alerts.add(alert_key)
 
@@ -236,8 +240,3 @@ win_rate = (tot_w / closed_trades * 100) if closed_trades > 0 else 0.0
 
 if tot_realized > 0.004:
     m_color, m_bg, m_border = "#22c55e", "rgba(34, 197, 94, 0.14)", "#16a34a"
-elif tot_realized < -0.004:
-    m_color, m_bg, m_border = "#ef4444", "rgba(239, 68, 68, 0.14)", "#991b1b"
-else:
-    m_color, m_bg, m_border = "#e2e8f0", "rgba(148, 163, 184, 0.10)", "#475569"
-
