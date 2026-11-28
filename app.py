@@ -4,7 +4,7 @@ import pandas as pd
 import numpy as np
 from datetime import datetime, timezone
 
-st.set_page_config(page_title="استراتيجية EMA 9 × VWAP — فريم 5m و 15m و 30m", layout="centered")
+st.set_page_config(page_title="استراتيجية EMA 9 × VWAP — دعم ومقاومة", layout="centered")
 
 st.markdown("""
 <style>
@@ -39,7 +39,7 @@ def get_usdt_data(coins, tf):
     exchange = ccxt.okx({"enableRateLimit": True})
     now = datetime.now(timezone.utc)
     start_m = datetime(now.year, now.month, 1, tzinfo=timezone.utc)
-    since_ms = int((start_m.timestamp() - 86400) * 1000)
+    since_ms = int((start_m.timestamp() - 86400 * 2) * 1000)
     out = {}
     errs = []
     for sym in coins:
@@ -66,7 +66,7 @@ def get_usdt_data(coins, tf):
             times = pd.to_datetime(arr[:, 0], unit="ms", utc=True)
             o, h, l, c, v = arr[:, 1], arr[:, 2], arr[:, 3], arr[:, 4], arr[:, 5]
 
-            # حساب VWAP اليومي (يتجدد كل يوم UTC)
+            # حساب VWAP اليومي
             tp = (h + l + c) / 3.0
             df_v = pd.DataFrame({"tp_v": tp * v, "v": v, "day": times.date})
             vwap = (df_v.groupby("day")["tp_v"].cumsum() / df_v.groupby("day")["v"].cumsum().replace(0, np.nan)).to_numpy()
@@ -82,7 +82,7 @@ def get_usdt_data(coins, tf):
             errs.append(sym)
     return out, errs
 
-def backtest_ema_vwap(data, ema_len, sl_m, rr):
+def backtest_ema_vwap_sr(data, ema_len, sr_lookback):
     now = datetime.now(timezone.utc)
     start_m = datetime(now.year, now.month, 1, tzinfo=timezone.utc)
     trades = []
@@ -90,7 +90,7 @@ def backtest_ema_vwap(data, ema_len, sl_m, rr):
     open_count = 0
 
     for sym, (times, opn, high, low, close, vwap, atr) in data.items():
-        if len(close) < ema_len + 15:
+        if len(close) < max(ema_len + 15, sr_lookback + 5):
             continue
 
         ema = pd.Series(close).ewm(span=ema_len, adjust=False).mean().to_numpy()
@@ -99,14 +99,11 @@ def backtest_ema_vwap(data, ema_len, sl_m, rr):
         cross_high = 0.0
         waiting_breakout = False
 
-        for i in range(1, len(close)):
+        for i in range(sr_lookback, len(close)):
             if np.isnan(vwap[i]) or np.isnan(vwap[i - 1]) or np.isnan(atr[i]):
                 continue
 
-            # الشرط 1: تقاطع EMA من الأسفل فوق VWAP (شمعة التقاطع)
             crossed_up = (ema[i - 1] <= vwap[i - 1]) and (ema[i] > vwap[i])
-
-            # الشرط 2 و 3: EMA فوق VWAP بفجوة واضحة + السعر فوق الخطين
             clear_gap = (ema[i] - vwap[i]) >= (atr[i] * 0.08)
             price_above_both = (close[i] > ema[i]) and (close[i] > vwap[i])
 
@@ -115,30 +112,34 @@ def backtest_ema_vwap(data, ema_len, sl_m, rr):
                     cross_high = high[i]
                     waiting_breakout = True
                 elif waiting_breakout:
-                    # الشرط 4: الشمعة التالية تكسر قمة شمعة التقاطع
                     if (ema[i] > vwap[i]) and clear_gap and price_above_both and (high[i] > cross_high) and times[i] >= start_m:
                         ep = max(cross_high, opn[i])
-                        if sl_m > 0:
-                            dist = atr[i] * sl_m
-                            sl = ep - dist
-                        else:
-                            sl = min(vwap[i], low[i - 1])
-                            dist = max(ep - sl, atr[i] * 0.5)
 
-                        tp = ep + (dist * rr) if rr > 0 else float("inf")
+                        # 1. تحديد الدعم السابق ووضع ستوب لوس أدنى منه
+                        prev_support = np.min(low[i - sr_lookback:i])
+                        sl = prev_support - (atr[i] * 0.15)
+                        if sl >= ep:
+                            sl = ep - (atr[i] * 1.0)
+
+                        # 2. تحديد أقرب مقاومة قادمة أعلى من سعر الدخول
+                        res_window = high[max(0, i - sr_lookback * 2):i]
+                        higher_peaks = res_window[res_window >= ep + (atr[i] * 0.5)]
+                        if len(higher_peaks) > 0:
+                            tp = float(np.min(higher_peaks))
+                        else:
+                            # في حال عدم وجود مقاومة سابقة أعلى (اختراق قمة)، يكون الهدف ضعف المخاطرة
+                            tp = ep + ((ep - sl) * 2.0)
+
                         in_pos = True
                         waiting_breakout = False
                     elif ema[i] <= vwap[i]:
                         waiting_breakout = False
             else:
-                if sl > 0 and low[i] <= sl:
+                if low[i] <= sl:
                     trades.append((sym, times[i], -100.0 * ((ep - sl) / ep)))
                     in_pos = False
-                elif tp < float("inf") and high[i] >= tp:
+                elif high[i] >= tp:
                     trades.append((sym, times[i], 100.0 * ((tp - ep) / ep)))
-                    in_pos = False
-                elif tp == float("inf") and ema[i] < vwap[i]:
-                    trades.append((sym, times[i], 100.0 * ((close[i] - ep) / ep)))
                     in_pos = False
 
         if in_pos:
@@ -152,23 +153,19 @@ top_box = st.empty()
 show_cfg = st.checkbox("⚙️ إظهار الإعدادات")
 if show_cfg:
     box = st.container(border=True)
-    box.markdown("#### 🛠️ إعدادات استراتيجية EMA × VWAP")
+    box.markdown("#### 🛠️ إعدادات استراتيجية EMA × VWAP (دعم ومقاومة)")
 
-    r1a, r1b = box.columns(2)
-    ema_len = r1a.number_input("رقم متوسط EMA", min_value=2, max_value=200, value=9, step=1, key="ema_vwap_len")
-    tf = r1b.selectbox("الفريم (Timeframe)", ["5m", "15m", "30m"], index=1, key="tf_vwap_5_15_30")
-
-    r2a, r2b = box.columns(2)
-    sl_m = r2a.number_input("ATR SL (0 - 6)", min_value=0.0, max_value=6.0, value=1.5, step=0.1, key="sl_vwap")
-    rr = r2b.number_input("R : R (0 - 6)", min_value=0.0, max_value=6.0, value=2.0, step=0.1, key="rr_vwap")
+    c1, c2, c3 = box.columns(3)
+    ema_len = c1.number_input("رقم متوسط EMA", min_value=2, max_value=200, value=9, step=1, key="ema_sr_len")
+    tf = c2.selectbox("الفريم", ["5m", "15m", "30m"], index=1, key="tf_sr")
+    sr_lb = c3.number_input("شموع الدعم والمقاومة", min_value=10, max_value=200, value=30, step=5, key="sr_lb")
 else:
-    ema_len = st.session_state.get("ema_vwap_len", 9)
-    tf = st.session_state.get("tf_vwap_5_15_30", "15m")
-    sl_m = st.session_state.get("sl_vwap", 1.5)
-    rr = st.session_state.get("rr_vwap", 2.0)
+    ema_len = st.session_state.get("ema_sr_len", 9)
+    tf = st.session_state.get("tf_sr", "15m")
+    sr_lb = st.session_state.get("sr_lb", 30)
 
 mdata, errs = get_usdt_data(COINS, tf)
-tdf, open_pnl, open_count = backtest_ema_vwap(mdata, ema_len, sl_m, rr)
+tdf, open_pnl, open_count = backtest_ema_vwap_sr(mdata, ema_len, sr_lb)
 
 tot = tdf["pnl"].sum() if not tdf.empty else 0.0
 cnt = len(tdf)
