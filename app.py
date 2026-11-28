@@ -63,8 +63,7 @@ HALAL_COINS = {
     "APT21794-USD": "Aptos", "INJ-USD": "Injective", "SEI-USD": "Sei",
     "RENDER-USD": "Render", "ARB11841-USD": "Arbitrum",
     "DOT-USD": "Polkadot", "LINK-USD": "Chainlink", "ADA-USD": "Cardano",
-    "HBAR-USD": "Hedera", "XLM-USD": "Stellar", "ZEC-USD": "Zcash",
-    "XRP-USD": "XRP"
+    "HBAR-USD": "Hedera", "XLM-USD": "Stellar", "ZEC-USD": "Zcash"
 }
 
 ARABIC_MONTHS = {
