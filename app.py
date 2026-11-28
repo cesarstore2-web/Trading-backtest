@@ -39,7 +39,7 @@ HALAL_COINS = {
     "BTC-USD": "Bitcoin", "ETH-USD": "Ethereum", "SOL-USD": "Solana",
     "AVAX-USD": "Avalanche", "NEAR-USD": "NEAR", "SUI20947-USD": "Sui",
     "APT21794-USD": "Aptos", "INJ-USD": "Injective", "SEI-USD": "Sei",
-    "TIA22861-USD": "Celestia", "RENDER-USD": "Render", "ARB11841-USD": "Arbitrum",
+    "ATOM-USD": "Cosmos", "RENDER-USD": "Render", "ARB11841-USD": "Arbitrum",
     "DOT-USD": "Polkadot", "LINK-USD": "Chainlink", "ADA-USD": "Cardano",
     "HBAR-USD": "Hedera"
 }
@@ -260,6 +260,7 @@ tot_realized, tot_floating = 0.0, 0.0
 agg_weeks = {1: 0.0, 2: 0.0, 3: 0.0, 4: 0.0, 5: 0.0}
 live_signals = []
 failed_coins = []
+coin_stats = []
 last_candle_str = ""
 
 with st.spinner("جاري تحديث البيانات..."):
@@ -280,6 +281,11 @@ with st.spinner("جاري تحديث البيانات..."):
             tot_floating += f_prof
             for k in range(1, 6):
                 agg_weeks[k] += w_profs[k]
+
+            coin_stats.append(dict(
+                name=name, w=w, l=l, be=be_c,
+                real=r_prof, flt=f_prof, net=r_prof + f_prof
+            ))
 
             if sig:
                 live_signals.append(sig)
@@ -357,6 +363,45 @@ if live_signals:
         )
 else:
     st.info("لا توجد توصيات شراء حالياً.")
+
+# ---------- تفصيل العملات ----------
+def coin_row_html(c):
+    t_c, b_c, br_c = get_style_colors(c['net'])
+    return (
+        f"<div style='display:flex; justify-content:space-between; align-items:center; "
+        f"background:{b_c}; border:1px solid {br_c}; border-radius:10px; padding:8px 12px; margin-bottom:6px;'>"
+        f"<div>"
+        f"<div style='font-size:15px; font-weight:bold;'>🪙 {c['name']}</div>"
+        f"<div style='font-size:12px; color:#94a3b8;'>✅ {c['w']} &nbsp; ❌ {c['l']} &nbsp; ⚖️ {c['be']}</div>"
+        f"</div>"
+        f"<div style='text-align:left;'>"
+        f"<div style='font-size:16px; font-weight:bold; color:{t_c};'>{format_usd(c['net'])}</div>"
+        f"<div style='font-size:11px; color:#64748b;'>محققة {format_usd(c['real'])} | عائمة {format_usd(c['flt'])}</div>"
+        f"</div>"
+        f"</div>"
+    )
+
+
+def render_group(title, coins):
+    if not coins:
+        return
+    total = sum(c['net'] for c in coins)
+    st.markdown(f"**{title} ({len(coins)}) — المجموع: {format_usd(total)}**")
+    st.markdown("".join(coin_row_html(c) for c in coins), unsafe_allow_html=True)
+
+
+st.markdown("### 📊 تفصيل العملات")
+if coin_stats:
+    winners = sorted([c for c in coin_stats if c['net'] > 0.004], key=lambda x: x['net'], reverse=True)
+    losers = sorted([c for c in coin_stats if c['net'] < -0.004], key=lambda x: x['net'])
+    neutral = [c for c in coin_stats if abs(c['net']) <= 0.004]
+
+    render_group("🟢 العملات الرابحة", winners)
+    render_group("🔴 العملات الخاسرة", losers)
+    if neutral:
+        st.caption("⚪ بدون صفقات أو متعادلة: " + "، ".join(c['name'] for c in neutral))
+else:
+    st.info("لا توجد بيانات لعرض التفصيل.")
 
 if failed_coins:
     st.warning("تعذّر جلب بيانات: " + "، ".join(failed_coins))
