@@ -4,7 +4,7 @@ import pandas as pd
 import numpy as np
 from datetime import datetime, timezone
 
-# إعدادات الصفحة والتصميم الداكن المطابق للصورة
+# إعدادات الصفحة والتصميم الداكن
 st.set_page_config(page_title="تقاطع المتوسطات — سبوت العملات الحلال", layout="centered")
 
 st.markdown("""
@@ -35,13 +35,12 @@ st.markdown("""
 </style>
 """, unsafe_allow_html=True)
 
-# العنوان الرئيسي
 st.markdown("<h2 style='text-align: center;'>📈 تقاطع المتوسطات — سبوت العملات الحلال</h2>", unsafe_allow_html=True)
 
-# قائمة العملات (تم تصحيح رمز TIA ليتوافق مع Yahoo Finance)
-COINS = ["BTC-USD", "ETH-USD", "SOL-USD", "ADA-USD", "TIA22861-USD"]
+# قائمة العملات بعد حذف TIA
+COINS = ["BTC-USD", "ETH-USD", "SOL-USD", "ADA-USD"]
 
-# قيم افتراضية في الذاكرة قبل فتح الإعدادات
+# تهيئة المتغيرات في الجلسة
 if "ma1_type" not in st.session_state: st.session_state.ma1_type = "EMA"
 if "ma1_len" not in st.session_state: st.session_state.ma1_len = 9
 if "ma2_type" not in st.session_state: st.session_state.ma2_type = "EMA"
@@ -50,7 +49,6 @@ if "timeframe" not in st.session_state: st.session_state.timeframe = "1h"
 if "atr_sl" not in st.session_state: st.session_state.atr_sl = 1.5
 if "rr_ratio" not in st.session_state: st.session_state.rr_ratio = 2.0
 
-# دالة حساب المتوسطات
 def calc_ma(series, ma_type, length):
     if ma_type == "SMA":
         return series.rolling(window=length).mean()
@@ -60,7 +58,6 @@ def calc_ma(series, ma_type, length):
         weights = np.arange(1, length + 1)
         return series.rolling(length).apply(lambda x: np.dot(x, weights) / weights.sum(), raw=True)
 
-# دالة الباك-تيست ومحاكاة الصفقات للشهر الحالي
 @st.cache_data(ttl=300)
 def run_strategy(ma1_t, ma1_l, ma2_t, ma2_l, tf, atr_mult, rr):
     now = datetime.now(timezone.utc)
@@ -68,11 +65,13 @@ def run_strategy(ma1_t, ma1_l, ma2_t, ma2_l, tf, atr_mult, rr):
     
     trades = []
     errors = []
-    capital_per_trade = 100.0  # حجم الصفقة الافتراضي بالدولار
+    capital_per_trade = 100.0
+    # تحديد فترة الجلب المناسبة للفريم (yfinance يسمح بـ 60 يوم كحد أقصى لفريم 5m)
+    fetch_period = "59d" if tf == "5m" else "60d"
 
     for symbol in COINS:
         try:
-            df = yf.download(symbol, period="60d", interval=tf, progress=False)
+            df = yf.download(symbol, period=fetch_period, interval=tf, progress=False)
             if df.empty or len(df) < max(ma1_l, ma2_l) + 15:
                 errors.append(symbol)
                 continue
@@ -100,39 +99,66 @@ def run_strategy(ma1_t, ma1_l, ma2_t, ma2_l, tf, atr_mult, rr):
                 if ts.tzinfo is None:
                     ts = ts.tz_localize("UTC")
 
+                bullish_cross = prev["MA1"] <= prev["MA2"] and row["MA1"] > row["MA2"]
+                bearish_cross = prev["MA1"] >= prev["MA2"] and row["MA1"] < row["MA2"]
+
                 if not in_pos:
-                    # شرط تقاطع المتوسط السريع فوق البطيء (شراء سبوت)
-                    if prev["MA1"] <= prev["MA2"] and row["MA1"] > row["MA2"] and ts >= start_of_month:
+                    if bullish_cross and ts >= start_of_month:
                         entry_price = float(row["Close"])
                         atr_val = float(row["ATR"])
-                        if np.isnan(atr_val) or atr_val == 0: continue
-                        sl = entry_price - (atr_val * atr_mult)
-                        tp = entry_price + ((entry_price - sl) * rr)
+                        if np.isnan(atr_val) or atr_val <= 0:
+                            continue
+                        
+                        # تفعيل منطق ATR SL من 0 إلى 6
+                        if atr_mult > 0:
+                            risk_dist = atr_val * atr_mult
+                            sl = entry_price - risk_dist
+                        else:
+                            # إذا كان ATR SL = 0 فلا يوجد وقف خسارة سعري ثابت (الخروج بالتقاطع العكسي)
+                            risk_dist = atr_val
+                            sl = 0.0
+
+                        # تفعيل منطق R:R من 0 إلى 6
+                        if rr > 0:
+                            tp = entry_price + (risk_dist * rr)
+                        else:
+                            # إذا كان R:R = 0 فلا يوجد هدف ثابت (الخروج بالتقاطع العكسي)
+                            tp = float("inf")
+
                         in_pos = True
                 else:
                     low_p = float(row["Low"])
                     high_p = float(row["High"])
-                    if low_p <= sl:
+                    close_p = float(row["Close"])
+
+                    # 1. التحقق من ضرب وقف الخسارة (إذا كان مفعلاً > 0)
+                    if sl > 0 and low_p <= sl:
                         pnl = -capital_per_trade * ((entry_price - sl) / entry_price)
                         trades.append({"time": ts, "pnl": pnl})
                         in_pos = False
-                    elif high_p >= tp:
+                    # 2. التحقق من ضرب الهدف (إذا كان مفعلاً > 0)
+                    elif tp < float("inf") and high_p >= tp:
                         pnl = capital_per_trade * ((tp - entry_price) / entry_price)
                         trades.append({"time": ts, "pnl": pnl})
                         in_pos = False
+                    # 3. الخروج عند التقاطع السلبي المعاكس (يعمل دائماً كحماية أو كخروج أساسي عند تصفير SL أو R:R)
+                    elif bearish_cross:
+                        pnl = capital_per_trade * ((close_p - entry_price) / entry_price)
+                        trades.append({"time": ts, "pnl": pnl})
+                        in_pos = False
+
         except Exception:
             errors.append(symbol)
 
     return pd.DataFrame(trades), errors
 
-# تنفيذ الاستراتيجية بالقيم الحالية
+# تشغيل الاستراتيجية
 trades_df, failed_coins = run_strategy(
     st.session_state.ma1_type, st.session_state.ma1_len,
     st.session_state.ma2_type, st.session_state.ma2_len,
     st.session_state.timeframe, st.session_state.atr_sl, st.session_state.rr_ratio
 )
 
-# حساب الإحصائيات
 total_pnl = trades_df["pnl"].sum() if not trades_df.empty else 0.0
 closed_count = len(trades_df)
 win_rate = (len(trades_df[trades_df["pnl"] > 0]) / closed_count * 100) if closed_count > 0 else 0.0
@@ -157,28 +183,30 @@ if show_settings:
     with st.container(border=True):
         st.markdown("#### 🛠️ إعدادات استراتيجية تقاطع المتوسطين")
         
-        # نافذة المتوسط الأول (السريع)
         c1, c2 = st.columns(2)
         with c1:
             st.session_state.ma1_type = st.selectbox("نوع المتوسط الأول", ["EMA", "SMA", "WMA"], index=["EMA", "SMA", "WMA"].index(st.session_state.ma1_type))
         with c2:
             st.session_state.ma1_len = st.number_input("رقم المتوسط الأول", min_value=2, value=st.session_state.ma1_len, step=1)
 
-        # نافذة المتوسط الثاني (البطيء)
         c3, c4 = st.columns(2)
         with c3:
             st.session_state.ma2_type = st.selectbox("نوع المتوسط الثاني", ["EMA", "SMA", "WMA"], index=["EMA", "SMA", "WMA"].index(st.session_state.ma2_type))
         with c4:
             st.session_state.ma2_len = st.number_input("رقم المتوسط الثاني", min_value=2, value=st.session_state.ma2_len, step=1)
 
-        # نافذة الفريمات، ATR SL، و R:R
+        # الفريمات (تم حذف 1d وتعويضه بـ 5m) + ATR SL و R:R من 0.0 إلى 6.0
+        tf_options = ["5m", "15m", "30m", "1h", "4h"]
+        if st.session_state.timeframe not in tf_options:
+            st.session_state.timeframe = "1h"
+
         c5, c6, c7 = st.columns(3)
         with c5:
-            st.session_state.timeframe = st.selectbox("الفريم (Timeframe)", ["15m", "30m", "1h", "4h", "1d"], index=["15m", "30m", "1h", "4h", "1d"].index(st.session_state.timeframe))
+            st.session_state.timeframe = st.selectbox("الفريم (Timeframe)", tf_options, index=tf_options.index(st.session_state.timeframe))
         with c6:
-            st.session_state.atr_sl = st.number_input("ATR SL (معامل الوقف)", min_value=0.1, value=st.session_state.atr_sl, step=0.1)
+            st.session_state.atr_sl = st.number_input("ATR SL (0 - 6)", min_value=0.0, max_value=6.0, value=float(st.session_state.atr_sl), step=0.1)
         with c7:
-            st.session_state.rr_ratio = st.number_input("R : R (العائد للمخاطرة)", min_value=0.5, value=st.session_state.rr_ratio, step=0.1)
+            st.session_state.rr_ratio = st.number_input("R : R (0 - 6)", min_value=0.0, max_value=6.0, value=float(st.session_state.rr_ratio), step=0.1)
 
 # 3. مربعات الربح الصافي للأسابيع
 def get_week_pnl(start_day, end_day):
@@ -197,16 +225,3 @@ with col1:
 with col2:
     st.markdown(f'<div class="week-card {"loss" if w2<0 else ("profit" if w2>0 else "")}"><div class="sub-text">الأسبوع 2 (8–14)</div><b>${w2:.2f}</b></div>', unsafe_allow_html=True)
 with col3:
-    st.markdown(f'<div class="week-card {"loss" if w3<0 else ("profit" if w3>0 else "")}"><div class="sub-text">الأسبوع 3 (15–21)</div><b>${w3:.2f}</b></div>', unsafe_allow_html=True)
-
-col4, col5 = st.columns(2)
-with col4:
-    st.markdown(f'<div class="week-card {"loss" if w4<0 else ("profit" if w4>0 else "")}"><div class="sub-text">الأسبوع 4 (22–28)</div><b>${w4:.2f}</b></div>', unsafe_allow_html=True)
-with col5:
-    st.markdown('<div class="week-card"><div class="sub-text">الأسبوع 5 (29–30)</div><b>—</b></div>', unsafe_allow_html=True)
-
-# تنبيهات البيانات
-if failed_coins:
-    st.warning(f"تعذّر جلب: {', '.join(failed_coins)} (تحقق من رمز Yahoo في COINS).")
-
-st.caption(f"آخر تحديث: {datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M')} UTC • بيانات yfinance • تتجدد كل 5 دقائق")
