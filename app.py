@@ -36,7 +36,7 @@ st.markdown("""
 
 st.markdown("<h2 style='text-align: center;'>📈 تقاطع المتوسطات — سبوت العملات الحلال</h2>", unsafe_allow_html=True)
 
-COINS = ["BTC-USD", "ETH-USD", "SOL-USD", "ADA-USD"]
+COINS = ("BTC-USD", "ETH-USD", "SOL-USD", "ADA-USD")
 
 if "ma1_type" not in st.session_state:
     st.session_state.ma1_type = "EMA"
@@ -53,127 +53,123 @@ if "atr_sl" not in st.session_state:
 if "rr_ratio" not in st.session_state:
     st.session_state.rr_ratio = 2.0
 
-def calc_ma(series, ma_type, length):
+def calc_ma_fast(close_arr, ma_type, length):
+    s = pd.Series(close_arr)
     if ma_type == "SMA":
-        return series.rolling(window=length).mean()
+        return s.rolling(window=length).mean().to_numpy()
     elif ma_type == "EMA":
-        return series.ewm(span=length, adjust=False).mean()
+        return s.ewm(span=length, adjust=False).mean().to_numpy()
     elif ma_type == "WMA":
-        weights = np.arange(1, length + 1)
-        return series.rolling(length).apply(lambda x: np.dot(x, weights) / weights.sum(), raw=True)
+        weights = np.arange(1, length + 1, dtype=float)
+        weights /= weights.sum()
+        res = np.convolve(close_arr, weights[::-1], mode="valid")
+        return np.concatenate([np.full(length - 1, np.nan), res])
 
-@st.cache_data(ttl=300)
-def run_strategy(ma1_t, ma1_l, ma2_t, ma2_l, tf, atr_mult, rr):
+# 1. دالة جلب البيانات وتخزينها في الذاكرة (لا تتكرر عند تغيير الإعدادات)
+@st.cache_data(ttl=300, show_spinner=False)
+def fetch_market_data(coins, tf):
+    fetch_period = "35d" if tf == "5m" else "45d"
+    data_dict = {}
+    errors = []
+    try:
+        raw = yf.download(list(coins), period=fetch_period, interval=tf, group_by="ticker", progress=False, threads=True)
+        for symbol in coins:
+            try:
+                df = raw[symbol].dropna() if len(coins) > 1 else raw.dropna()
+                if df.empty or len(df) < 20:
+                    errors.append(symbol)
+                    continue
+                if df.index.tzinfo is None:
+                    df.index = df.index.tz_localize("UTC")
+                
+                high = df["High"].to_numpy(dtype=float)
+                low = df["Low"].to_numpy(dtype=float)
+                close = df["Close"].to_numpy(dtype=float)
+                
+                prev_close = np.roll(close, 1)
+                prev_close[0] = close[0]
+                tr = np.maximum(high - low, np.maximum(np.abs(high - prev_close), np.abs(low - prev_close)))
+                atr = pd.Series(tr).rolling(14).mean().to_numpy()
+
+                data_dict[symbol] = {
+                    "times": df.index,
+                    "high": high,
+                    "low": low,
+                    "close": close,
+                    "atr": atr
+                }
+            except Exception:
+                errors.append(symbol)
+    except Exception:
+        errors = list(coins)
+    return data_dict, errors
+
+# 2. دالة محاكاة سريعة جداً تعمل على مصفوفات NumPy مباشرة
+def run_fast_backtest(data_dict, ma1_t, ma1_l, ma2_t, ma2_l, atr_mult, rr):
     now = datetime.now(timezone.utc)
     start_of_month = datetime(now.year, now.month, 1, tzinfo=timezone.utc)
     trades = []
-    errors = []
     capital_per_trade = 100.0
-    fetch_period = "59d" if tf == "5m" else "60d"
 
-    for symbol in COINS:
-        try:
-            df = yf.download(symbol, period=fetch_period, interval=tf, progress=False)
-            if df.empty or len(df) < max(ma1_l, ma2_l) + 15:
-                errors.append(symbol)
+    for symbol, d in data_dict.items():
+        close = d["close"]
+        if len(close) < max(ma1_l, ma2_l) + 15:
+            continue
+
+        ma1 = calc_ma_fast(close, ma1_t, ma1_l)
+        ma2 = calc_ma_fast(close, ma2_t, ma2_l)
+        high = d["high"]
+        low = d["low"]
+        atr = d["atr"]
+        times = d["times"]
+
+        in_pos = False
+        entry_price = 0.0
+        sl = 0.0
+        tp = 0.0
+
+        for i in range(1, len(close)):
+            if np.isnan(ma1[i]) or np.isnan(ma2[i]) or np.isnan(ma1[i - 1]) or np.isnan(ma2[i - 1]):
                 continue
 
-            if isinstance(df.columns, pd.MultiIndex):
-                df.columns = df.columns.get_level_values(0)
+            bullish = ma1[i - 1] <= ma2[i - 1] and ma1[i] > ma2[i]
+            bearish = ma1[i - 1] >= ma2[i - 1] and ma1[i] < ma2[i]
 
-            df["MA1"] = calc_ma(df["Close"], ma1_t, ma1_l)
-            df["MA2"] = calc_ma(df["Close"], ma2_t, ma2_l)
+            if not in_pos:
+                if bullish and times[i] >= start_of_month:
+                    atr_val = atr[i]
+                    if np.isnan(atr_val) or atr_val <= 0:
+                        continue
+                    entry_price = close[i]
+                    if atr_mult > 0:
+                        risk_dist = atr_val * atr_mult
+                        sl = entry_price - risk_dist
+                    else:
+                        risk_dist = atr_val
+                        sl = 0.0
 
-            high_low = df["High"] - df["Low"]
-            high_close = np.abs(df["High"] - df["Close"].shift())
-            low_close = np.abs(df["Low"] - df["Close"].shift())
-            tr = pd.concat([high_low, high_close, low_close], axis=1).max(axis=1)
-            df["ATR"] = tr.rolling(14).mean()
+                    tp = entry_price + (risk_dist * rr) if rr > 0 else float("inf")
+                    in_pos = True
+            else:
+                if sl > 0 and low[i] <= sl:
+                    pnl = -capital_per_trade * ((entry_price - sl) / entry_price)
+                    trades.append({"time": times[i], "pnl": pnl})
+                    in_pos = False
+                elif tp < float("inf") and high[i] >= tp:
+                    pnl = capital_per_trade * ((tp - entry_price) / entry_price)
+                    trades.append({"time": times[i], "pnl": pnl})
+                    in_pos = False
+                elif bearish:
+                    pnl = capital_per_trade * ((close[i] - entry_price) / entry_price)
+                    trades.append({"time": times[i], "pnl": pnl})
+                    in_pos = False
 
-            in_pos = False
-            entry_price = 0.0
-            sl = 0.0
-            tp = 0.0
+    return pd.DataFrame(trades)
 
-            for i in range(1, len(df)):
-                row = df.iloc[i]
-                prev = df.iloc[i - 1]
-                ts = df.index[i]
-                if ts.tzinfo is None:
-                    ts = ts.tz_localize("UTC")
+# 1. مربع الربح الصافي للشهر الحالي (يُحجز مكانه أولاً ليظهر فوراً)
+header_placeholder = st.empty()
 
-                bullish_cross = prev["MA1"] <= prev["MA2"] and row["MA1"] > row["MA2"]
-                bearish_cross = prev["MA1"] >= prev["MA2"] and row["MA1"] < row["MA2"]
-
-                if not in_pos:
-                    if bullish_cross and ts >= start_of_month:
-                        entry_price = float(row["Close"])
-                        atr_val = float(row["ATR"])
-                        if np.isnan(atr_val) or atr_val <= 0:
-                            continue
-
-                        if atr_mult > 0:
-                            risk_dist = atr_val * atr_mult
-                            sl = entry_price - risk_dist
-                        else:
-                            risk_dist = atr_val
-                            sl = 0.0
-
-                        if rr > 0:
-                            tp = entry_price + (risk_dist * rr)
-                        else:
-                            tp = float("inf")
-
-                        in_pos = True
-                else:
-                    low_p = float(row["Low"])
-                    high_p = float(row["High"])
-                    close_p = float(row["Close"])
-
-                    if sl > 0 and low_p <= sl:
-                        pnl = -capital_per_trade * ((entry_price - sl) / entry_price)
-                        trades.append({"time": ts, "pnl": pnl})
-                        in_pos = False
-                    elif tp < float("inf") and high_p >= tp:
-                        pnl = capital_per_trade * ((tp - entry_price) / entry_price)
-                        trades.append({"time": ts, "pnl": pnl})
-                        in_pos = False
-                    elif bearish_cross:
-                        pnl = capital_per_trade * ((close_p - entry_price) / entry_price)
-                        trades.append({"time": ts, "pnl": pnl})
-                        in_pos = False
-
-        except Exception:
-            errors.append(symbol)
-
-    return pd.DataFrame(trades), errors
-
-trades_df, failed_coins = run_strategy(
-    st.session_state.ma1_type,
-    st.session_state.ma1_len,
-    st.session_state.ma2_type,
-    st.session_state.ma2_len,
-    st.session_state.timeframe,
-    st.session_state.atr_sl,
-    st.session_state.rr_ratio
-)
-
-total_pnl = trades_df["pnl"].sum() if not trades_df.empty else 0.0
-closed_count = len(trades_df)
-win_rate = (len(trades_df[trades_df["pnl"] > 0]) / closed_count * 100) if closed_count > 0 else 0.0
-
-card_cls = "profit" if total_pnl > 0 else ""
-num_cls = "pos" if total_pnl > 0 else ""
-sign = "+" if total_pnl > 0 else ("-" if total_pnl < 0 else "")
-
-st.markdown(f"""
-<div class="main-card {card_cls}">
-    <div class="sub-text">صافي ربح شهر نوفمبر 2026 (UTC)</div>
-    <div class="big-num {num_cls}">{sign}${abs(total_pnl):.2f}</div>
-    <div class="sub-text">{closed_count} صفقة مغلقة • نسبة النجاح {win_rate:.0f}% • عائم على المفتوحة: $0.00</div>
-</div>
-""", unsafe_allow_html=True)
-
+# 2. زر الإعدادات بين مربع الشهر الحالي ومربعات الأسابيع
 show_settings = st.checkbox("⚙️ إظهار الإعدادات")
 
 if show_settings:
@@ -204,6 +200,35 @@ if show_settings:
         with c7:
             st.session_state.rr_ratio = st.number_input("R : R (0 - 6)", min_value=0.0, max_value=6.0, value=float(st.session_state.rr_ratio), step=0.1)
 
+# جلب البيانات وتشغيل الاستراتيجية
+market_data, failed_coins = fetch_market_data(COINS, st.session_state.timeframe)
+trades_df = run_fast_backtest(
+    market_data,
+    st.session_state.ma1_type,
+    st.session_state.ma1_len,
+    st.session_state.ma2_type,
+    st.session_state.ma2_len,
+    st.session_state.atr_sl,
+    st.session_state.rr_ratio
+)
+
+total_pnl = trades_df["pnl"].sum() if not trades_df.empty else 0.0
+closed_count = len(trades_df)
+win_rate = (len(trades_df[trades_df["pnl"] > 0]) / closed_count * 100) if closed_count > 0 else 0.0
+
+card_cls = "profit" if total_pnl > 0 else ""
+num_cls = "pos" if total_pnl > 0 else ""
+sign = "+" if total_pnl > 0 else ("-" if total_pnl < 0 else "")
+
+header_placeholder.markdown(f"""
+<div class="main-card {card_cls}">
+    <div class="sub-text">صافي ربح شهر نوفمبر 2026 (UTC)</div>
+    <div class="big-num {num_cls}">{sign}${abs(total_pnl):.2f}</div>
+    <div class="sub-text">{closed_count} صفقة مغلقة • نسبة النجاح {win_rate:.0f}% • عائم على المفتوحة: $0.00</div>
+</div>
+""", unsafe_allow_html=True)
+
+# 3. مربعات الربح الصافي للأسابيع
 def get_week_pnl(start_day, end_day):
     if trades_df.empty:
         return 0.0
@@ -224,17 +249,3 @@ col1, col2, col3 = st.columns(3)
 with col1:
     st.markdown(f'<div class="week-card {c_w1}"><div class="sub-text">الأسبوع 1 (1–7)</div><b>${w1:.2f}</b></div>', unsafe_allow_html=True)
 with col2:
-    st.markdown(f'<div class="week-card {c_w2}"><div class="sub-text">الأسبوع 2 (8–14)</div><b>${w2:.2f}</b></div>', unsafe_allow_html=True)
-with col3:
-    st.markdown(f'<div class="week-card {c_w3}"><div class="sub-text">الأسبوع 3 (15–21)</div><b>${w3:.2f}</b></div>', unsafe_allow_html=True)
-
-col4, col5 = st.columns(2)
-with col4:
-    st.markdown(f'<div class="week-card {c_w4}"><div class="sub-text">الأسبوع 4 (22–28)</div><b>${w4:.2f}</b></div>', unsafe_allow_html=True)
-with col5:
-    st.markdown('<div class="week-card"><div class="sub-text">الأسبوع 5 (29–30)</div><b>—</b></div>', unsafe_allow_html=True)
-
-if failed_coins:
-    st.warning(f"تعذّر جلب: {', '.join(failed_coins)} (تحقق من رمز Yahoo في COINS).")
-
-st.caption(f"آخر تحديث: {datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M')} UTC • بيانات yfinance • تتجدد كل 5 دقائق")
