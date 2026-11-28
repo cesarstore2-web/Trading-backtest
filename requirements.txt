@@ -1,4 +1,4 @@
 streamlit
-ccxt
+yfinance
 pandas
 numpy
