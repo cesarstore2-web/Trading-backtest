@@ -1,5 +1,5 @@
 import streamlit as st
-import ccxt
+import requests
 import pandas as pd
 import numpy as np
 from datetime import datetime, timezone
@@ -34,37 +34,52 @@ COINS = (
     "NEAR/USDT"
 )
 
+def fetch_kucoin_candles(symbol, tf, start_sec):
+    k_sym = symbol.replace("/", "-")
+    k_tf = {"5m": "5min", "15m": "15min", "30m": "30min"}[tf]
+    step_sec = {"5m": 300, "15m": 900, "30m": 1800}[tf]
+    now_sec = int(datetime.now(timezone.utc).timestamp())
+    all_rows = []
+    cur_end = now_sec
+
+    for _ in range(8):
+        cur_start = max(start_sec, cur_end - (1400 * step_sec))
+        url = f"https://kucoin.com{k_tf}&symbol={k_sym}&startAt={cur_start}&endAt={cur_end}"
+        r = requests.get(url, timeout=10).json()
+        data = r.get("data", [])
+        if not data:
+            break
+        all_rows.extend(data)
+        cur_end = cur_start - 1
+        if cur_start <= start_sec:
+            break
+
+    if not all_rows:
+        return None
+    # KuCoin format: [time, open, close, high, low, volume, turnover]
+    arr = np.array(all_rows, dtype=float)
+    arr = arr[np.argsort(arr[:, 0])]
+    _, idx = np.unique(arr[:, 0], return_index=True)
+    arr = arr[idx]
+    times = pd.to_datetime(arr[:, 0], unit="s", utc=True)
+    o, c, h, l, v = arr[:, 1], arr[:, 2], arr[:, 3], arr[:, 4], arr[:, 5]
+    return times, o, h, l, c, v
+
 @st.cache_data(ttl=300, show_spinner=False)
 def get_usdt_data(coins, tf):
-    exchange = ccxt.okx({"enableRateLimit": True})
     now = datetime.now(timezone.utc)
     start_m = datetime(now.year, now.month, 1, tzinfo=timezone.utc)
-    since_ms = int((start_m.timestamp() - 86400 * 2) * 1000)
+    start_sec = int(start_m.timestamp() - 86400 * 2)
     out = {}
     errs = []
+
     for sym in coins:
         try:
-            all_ohlcv = []
-            fetch_since = since_ms
-            for _ in range(12):
-                batch = exchange.fetch_ohlcv(sym, timeframe=tf, since=fetch_since, limit=1000)
-                if not batch:
-                    break
-                all_ohlcv.extend(batch)
-                fetch_since = batch[-1] + 1
-                if len(batch) < 1000:
-                    break
-
-            if len(all_ohlcv) < 30:
+            res = fetch_kucoin_candles(sym, tf, start_sec)
+            if res is None or len(res[0]) < 30:
                 errs.append(sym)
                 continue
-
-            arr = np.array(all_ohlcv, dtype=float)
-            _, unique_idx = np.unique(arr[:, 0], return_index=True)
-            arr = arr[unique_idx]
-
-            times = pd.to_datetime(arr[:, 0], unit="ms", utc=True)
-            o, h, l, c, v = arr[:, 1], arr[:, 2], arr[:, 3], arr[:, 4], arr[:, 5]
+            times, o, h, l, c, v = res
 
             # حساب VWAP اليومي
             tp = (h + l + c) / 3.0
@@ -73,7 +88,7 @@ def get_usdt_data(coins, tf):
 
             # حساب ATR
             pc = np.roll(c, 1)
-            pc = c
+            pc[0] = c[0]
             tr = np.maximum(h - l, np.maximum(np.abs(h - pc), np.abs(l - pc)))
             atr = pd.Series(tr).rolling(14).mean().to_numpy()
 
@@ -115,19 +130,18 @@ def backtest_ema_vwap_sr(data, ema_len, sr_lookback):
                     if (ema[i] > vwap[i]) and clear_gap and price_above_both and (high[i] > cross_high) and times[i] >= start_m:
                         ep = max(cross_high, opn[i])
 
-                        # 1. تحديد الدعم السابق ووضع ستوب لوس أدنى منه
+                        # 1. ستوب لوس أدنى من الدعم السابق
                         prev_support = np.min(low[i - sr_lookback:i])
                         sl = prev_support - (atr[i] * 0.15)
                         if sl >= ep:
                             sl = ep - (atr[i] * 1.0)
 
-                        # 2. تحديد أقرب مقاومة قادمة أعلى من سعر الدخول
+                        # 2. الهدف أقرب مقاومة قادمة
                         res_window = high[max(0, i - sr_lookback * 2):i]
                         higher_peaks = res_window[res_window >= ep + (atr[i] * 0.5)]
                         if len(higher_peaks) > 0:
                             tp = float(np.min(higher_peaks))
                         else:
-                            # في حال عدم وجود مقاومة سابقة أعلى (اختراق قمة)، يكون الهدف ضعف المخاطرة
                             tp = ep + ((ep - sl) * 2.0)
 
                         in_pos = True
@@ -213,4 +227,4 @@ if not tdf.empty:
 if errs:
     st.warning(f"تعذّر جلب: {', '.join(errs)}")
 
-st.caption(f"آخر تحديث: {datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M')} UTC • بيانات OKX Spot (USDT)")
+st.caption(f"آخر تحديث: {datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M')} UTC • بيانات KuCoin Spot (USDT)")
