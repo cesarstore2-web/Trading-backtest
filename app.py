@@ -1,210 +1,195 @@
 import streamlit as st
-import yfinance as yf
 import pandas as pd
 import numpy as np
-from datetime import datetime, timezone
+import requests
 
-st.set_page_config(page_title="استراتيجية الدايفرجنس والدعم الأخضر — سبوت العملات الحلال", layout="centered")
+st.set_page_config(page_title="ماسح توصيات باينانس - 1H", layout="centered")
 
-st.markdown("""
-<style>
-.stApp { background-color: #0e1117; color: #ffffff; direction: rtl; text-align: right; }
-.main-card { background-color: #2b1114; border: 1px solid #7f1d1d; border-radius: 12px; padding: 20px; text-align: center; margin-bottom: 15px; }
-.main-card.profit { background-color: #112b1a; border-color: #15803d; }
-.week-card { background-color: #161b22; border: 1px solid #30363d; border-radius: 10px; padding: 12px; text-align: center; margin-bottom: 10px; }
-.week-card.loss { border-color: #7f1d1d; background-color: #211215; }
-.week-card.profit { border-color: #15803d; background-color: #122117; }
-.big-num { font-size: 36px; font-weight: bold; color: #ff4b4b; margin: 5px 0; }
-.big-num.pos { color: #00cc66; }
-.sub-text { font-size: 13px; color: #9ca3af; }
-</style>
-""", unsafe_allow_html=True)
+# جلب بيانات تيليجرام من Streamlit Secrets
+TELEGRAM_BOT_TOKEN = st.secrets.get("TELEGRAM_BOT_TOKEN", "")
+TELEGRAM_CHAT_ID = st.secrets.get("TELEGRAM_CHAT_ID", "686708451")
 
-st.markdown("<h2 style='text-align: center;'>🟢 الدايفرجنس الأخضر + الدعم الأخضر — سبوت العملات الحلال</h2>", unsafe_allow_html=True)
+if "sent_alerts" not in st.session_state:
+    st.session_state.sent_alerts = set()
 
-COINS_MAP = {
-    "SOL/USDT": "SOL-USD",
-    "SUI/USDT": "SUI20947-USD",
-    "HBAR/USDT": "HBAR-USD",
-    "TIA/USDT": "TIA22861-USD",
-    "RENDER/USDT": "RENDER-USD",
-    "FET/USDT": "FET-USD",
-    "TAO/USDT": "TAO22974-USD",
-    "AVAX/USDT": "AVAX-USD",
-    "NEAR/USDT": "NEAR-USD",
-    "SEI/USDT": "SEI-USD",
-    "ICP/USDT": "ICP-USD",
-    "LINK/USDT": "LINK-USD",
-    "GRT/USDT": "GRT6719-USD",
-    "APT/USDT": "APT21794-USD"
-}
-
-def calc_rsi(close_arr, period=14):
-    delta = np.diff(close_arr, prepend=close_arr[0])
-    gain = np.where(delta > 0, delta, 0.0)
-    loss = np.where(delta < 0, -delta, 0.0)
-    avg_gain = pd.Series(gain).ewm(alpha=1/period, min_periods=period, adjust=False).mean().to_numpy()
-    avg_loss = pd.Series(loss).ewm(alpha=1/period, min_periods=period, adjust=False).mean().to_numpy()
-    rs = np.divide(avg_gain, avg_loss, out=np.zeros_like(avg_gain), where=avg_loss != 0)
-    return 100.0 - (100.0 / (1.0 + rs))
-
-@st.cache_data(ttl=300, show_spinner=False)
-def get_yf_data(coins_map, tf):
-    tickers = list(coins_map.values())
-    rev_map = {v: k for k, v in coins_map.items()}
-    out = {}
-    errs = []
+def send_telegram_msg(text):
+    if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
+        return False
+    url = f"https://telegram.org{TELEGRAM_BOT_TOKEN}/sendMessage"
+    payload = {"chat_id": TELEGRAM_CHAT_ID, "text": text, "parse_mode": "Markdown"}
     try:
-        raw = yf.download(tickers, period="35d", interval=tf, group_by="ticker", progress=False, threads=True)
-        for yf_sym in tickers:
-            name = rev_map[yf_sym]
-            try:
-                df = raw[yf_sym].dropna() if len(tickers) > 1 else raw.dropna()
-                if len(df) < 40:
-                    errs.append(name)
-                    continue
-                if df.index.tzinfo is None:
-                    df.index = df.index.tz_localize("UTC")
-                o = df["Open"].to_numpy(dtype=float)
-                h = df["High"].to_numpy(dtype=float)
-                l = df["Low"].to_numpy(dtype=float)
-                c = df["Close"].to_numpy(dtype=float)
-                pc = np.roll(c, 1)
-                pc[0] = c[0]
-                tr = np.maximum(h - l, np.maximum(np.abs(h - pc), np.abs(l - pc)))
-                atr = pd.Series(tr).rolling(14).mean().to_numpy()
-                out[name] = (df.index, o, h, l, c, atr)
-            except Exception:
-                errs.append(name)
+        r = requests.post(url, json=payload, timeout=10)
+        return r.status_code == 200
     except Exception:
-        errs = list(coins_map.keys())
-    return out, errs
+        return False
 
-def backtest_green_div_support(data, rsi_len, lookback, sl_m, rr):
-    now = datetime.now(timezone.utc)
-    start_m = datetime(now.year, now.month, 1, tzinfo=timezone.utc)
-    trades = []
-    open_pnl = 0.0
-    open_count = 0
+# عملات باينانس الـ 16
+BINANCE_PAIRS = [
+    "BTCUSDT", "ETHUSDT", "SOLUSDT", "AVAXUSDT",
+    "NEARUSDT", "SUIUSDT", "APTUSDT", "INJUSDT",
+    "SEIUSDT", "TIAUSDT", "RENDERUSDT", "ARBUSDT",
+    "DOTUSDT", "LINKUSDT", "ADAUSDT", "HBARUSDT"
+]
 
-    for sym, (times, opn, high, low, close, atr) in data.items():
-        if len(close) < max(rsi_len + 20, lookback + 10):
+# إعدادات الاستراتيجية الثابتة
+TIMEFRAME = "1h"
+MIN_BUY_RATIO = 80.0
+ZONE_LOOKBACK = 100
+ATR_LEN = 13
+ATR_MULT = 2.3
+RR_RATIO = 2.3
+
+# رأس الصفحة وزر التحديث
+col_title, col_btn = st.columns([3, 1])
+with col_title:
+    st.markdown("## 🎯 توصيات باينانس (1H)")
+with col_btn:
+    if st.button("🔄 تحديث"):
+        st.cache_data.clear()
+        st.rerun()
+
+st.caption("العملات: 16 | الفريم: 1 ساعة | ضغط الشراء ≥ 80% عند الدعم")
+
+def calc_atr(df, length):
+    hl = df['High'] - df['Low']
+    hc = (df['High'] - df['Close'].shift()).abs()
+    lc = (df['Low'] - df['Close'].shift()).abs()
+    tr = pd.concat([hl, hc, lc], axis=1).max(axis=1)
+    return tr.ewm(alpha=1.0 / length, adjust=False).mean()
+
+@st.cache_data(ttl=120)
+def fetch_binance_klines(symbol):
+    url = "https://binance.com"
+    params = {"symbol": symbol, "interval": TIMEFRAME, "limit": 150}
+    try:
+        r = requests.get(url, params=params, timeout=10)
+        data = r.json()
+        if not isinstance(data, list) or len(data) == 0:
+            return pd.DataFrame()
+        df = pd.DataFrame(data, columns=[
+            'Open_time', 'Open', 'High', 'Low', 'Close', 'Volume',
+            'Close_time', 'QAV', 'Trades', 'TBBAV', 'TBQAV', 'Ignore'
+        ])
+        for col in ['Open', 'High', 'Low', 'Close', 'Volume']:
+            df[col] = df[col].astype(float)
+        df['Open_time'] = pd.to_datetime(df['Open_time'], unit='ms')
+        return df
+    except Exception:
+        return pd.DataFrame()
+
+def check_signal(df, symbol):
+    if len(df) < ZONE_LOOKBACK + 5:
+        return None
+    df = df.copy()
+    df['ATR'] = calc_atr(df, ATR_LEN)
+    df['Vol_MA'] = df['Volume'].rolling(window=10).mean()
+
+    # فحص آخر شمعة مغلقة (-2) والشمعة الحالية (-1)
+    for idx, status in [(-2, "مؤكدة (شمعة مغلقة)"), (-1, "قيد التشكّل (حالية)")]:
+        row = df.iloc[idx]
+        if pd.isna(row['ATR']) or pd.isna(row['Vol_MA']):
             continue
 
-        rsi = calc_rsi(close, rsi_len)
-        in_pos = False
-        ep = sl = tp = 0.0
+        high_p, low_p, close_p, open_p, vol = row['High'], row['Low'], row['Close'], row['Open'], row['Volume']
+        c_range = high_p - low_p
+        buy_ratio = ((close_p - low_p) / c_range * 100.0) if (c_range > 0 and vol > 0) else 50.0
 
-        for i in range(lookback, len(close)):
-            if np.isnan(atr[i]) or np.isnan(rsi[i]):
-                continue
+        # شروط الدخول
+        cond_bullish = close_p > open_p
+        cond_buy_press = buy_ratio >= MIN_BUY_RATIO
+        cond_volume = vol >= (row['Vol_MA'] * 0.8)
 
-            if not in_pos:
-                if times[i] < start_m or atr[i] <= 0:
-                    continue
+        if cond_bullish and cond_buy_press and cond_volume:
+            end_pos = len(df) + idx
+            window_lows = df.iloc[end_pos - ZONE_LOOKBACK : end_pos]['Low'].values
+            support = np.min(window_lows)
+            tolerance = support * 0.005
 
-                sup_window_low = low[i - lookback:i - 3]
-                sup_window_rsi = rsi[i - lookback:i - 3]
-                if len(sup_window_low) < 5:
-                    continue
+            if (low_p <= (support + tolerance)) and (close_p >= support):
+                sl_dist = row['ATR'] * ATR_MULT
+                if sl_dist > 0:
+                    entry = close_p
+                    sl = entry - sl_dist
+                    tp = entry + (sl_dist * RR_RATIO)
+                    coin_name = symbol.replace("USDT", "/USDT")
+                    return {
+                        "coin": coin_name,
+                        "status": status,
+                        "is_closed": (idx == -2),
+                        "buy_ratio": round(buy_ratio, 1),
+                        "entry": entry,
+                        "sl": sl,
+                        "tp": tp,
+                        "time": str(row['Open_time'])
+                    }
+    return None
 
-                min_idx = int(np.argmin(sup_window_low))
-                support_low = sup_window_low[min_idx]
-                support_rsi = sup_window_rsi[min_idx]
+def format_price(p):
+    return f"{p:.4f}" if p < 10 else f"{p:.2f}"
 
-                zone_top = support_low + (atr[i] * 0.6)
-                zone_bottom = support_low - (atr[i] * 0.3)
+signals = []
+with st.spinner("جاري مسح عملات باينانس..."):
+    for sym in BINANCE_PAIRS:
+        df_k = fetch_binance_klines(sym)
+        if not df_k.empty:
+            sig = check_signal(df_k, sym)
+            if sig:
+                signals.append(sig)
+                # إرسال تنبيه تيليجرام مرة واحدة فقط لكل إشارة
+                alert_key = f"{sig['coin']}_{sig['time']}_{sig['status']}"
+                if alert_key not in st.session_state.sent_alerts:
+                    msg = (
+                        f"🚨 *توصية شراء باينانس (1H)*\n\n"
+                        f"🪙 *العملة:* `{sig['coin']}`\n"
+                        f"📌 *الحالة:* {sig['status']}\n"
+                        f"💪 *ضغط الشراء:* {sig['buy_ratio']}%\n"
+                        f"🔵 *الدخول:* `{format_price(sig['entry'])}`\n"
+                        f"🟢 *الهدف (TP):* `{format_price(sig['tp'])}`\n"
+                        f"🔴 *وقف الخسارة (SL):* `{format_price(sig['sl'])}`"
+                    )
+                    if send_telegram_msg(msg):
+                        st.session_state.sent_alerts.add(alert_key)
 
-                curr_low = min(low[i], low[i - 1])
-                curr_rsi = min(rsi[i], rsi[i - 1])
-                in_green_support = (curr_low <= zone_top) and (curr_low >= zone_bottom)
-                green_divergence = (curr_low <= support_low + (atr[i] * 0.15)) and (curr_rsi > support_rsi + 2.0) and (support_rsi < 45.0)
-                bull_bounce = (close[i] > opn[i]) and (close[i] > zone_top * 0.998)
-
-                if in_green_support and green_divergence and bull_bounce:
-                    ep = close[i]
-                    if sl_m > 0:
-                        dist = atr[i] * sl_m
-                        sl = ep - dist
-                    else:
-                        sl = zone_bottom - (atr[i] * 0.1)
-                        dist = max(ep - sl, atr[i] * 0.5)
-
-                    tp = ep + (dist * rr) if rr > 0 else float("inf")
-                    in_pos = True
-            else:
-                if low[i] <= sl:
-                    trades.append((sym, times[i], -100.0 * ((ep - sl) / ep)))
-                    in_pos = False
-                elif tp < float("inf") and high[i] >= tp:
-                    trades.append((sym, times[i], 100.0 * ((tp - ep) / ep)))
-                    in_pos = False
-                elif tp == float("inf") and rsi[i] >= 70.0:
-                    trades.append((sym, times[i], 100.0 * ((close[i] - ep) / ep)))
-                    in_pos = False
-
-        if in_pos:
-            open_count += 1
-            open_pnl += 100.0 * ((close[-1] - ep) / ep)
-
-    return pd.DataFrame(trades, columns=["coin", "time", "pnl"]), open_pnl, open_count
-
-top_box = st.empty()
-
-show_cfg = st.checkbox("⚙️ إظهار الإعدادات")
-if show_cfg:
-    box = st.container(border=True)
-    box.markdown("#### 🛠️ إعدادات الدايفرجنس الأخضر + الدعم الأخضر")
-
-    r1a, r1b = box.columns(2)
-    rsi_len = r1a.number_input("إعداد مؤشر RSI", min_value=2, max_value=50, value=14, step=1, key="rsi_div_len")
-    lookback = r1b.number_input("نطاق الدعم والدايفرجنس (شموع)", min_value=10, max_value=120, value=30, step=5, key="div_lb")
-
-    r2a, r2b, r2c = box.columns(3)
-    tf = r2a.selectbox("الفريم", ["5m", "15m", "30m"], index=1, key="tf_div")
-    sl_m = r2b.number_input("ATR SL (0 - 6)", min_value=0.0, max_value=6.0, value=0.0, step=0.1, key="sl_div")
-    rr = r2c.number_input("R : R (0 - 6)", min_value=0.0, max_value=6.0, value=3.0, step=0.1, key="rr_div")
+# --- عرض التوصيات ببطاقات ملونة وخط عريض ---
+if signals:
+    for s in signals:
+        badge_bg = "#16a34a" if s["is_closed"] else "#d97706"
+        border_col = "#22c55e" if s["is_closed"] else "#f59e0b"
+        
+        st.markdown(
+            f"""
+            <div style="border:2px solid {border_col}; border-radius:14px; padding:16px; margin-bottom:16px; background-color:rgba(255,255,255,0.03);">
+                <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:12px;">
+                    <span style="font-size:24px; font-weight:900; color:#f8fafc;">🪙 {s['coin']}</span>
+                    <span style="background-color:{badge_bg}; color:white; padding:4px 10px; border-radius:8px; font-size:13px; font-weight:bold;">{s['status']}</span>
+                </div>
+                <div style="font-size:14px; color:#94a3b8; margin-bottom:12px; font-weight:bold;">
+                    💪 ضغط الشراء: <span style="color:#38bdf8;">{s['buy_ratio']}%</span>
+                </div>
+                <div style="display:grid; grid-template-columns: 1fr 1fr 1fr; gap:8px; text-align:center;">
+                    <div style="background-color:rgba(59,130,246,0.15); border:1px solid #3b82f6; border-radius:10px; padding:10px;">
+                        <div style="font-size:13px; color:#93c5fd; font-weight:bold;">🔵 الدخول</div>
+                        <div style="font-size:19px; font-weight:900; color:#60a5fa; direction:ltr;">{format_price(s['entry'])}</div>
+                    </div>
+                    <div style="background-color:rgba(34,197,94,0.15); border:1px solid #22c55e; border-radius:10px; padding:10px;">
+                        <div style="font-size:13px; color:#86efac; font-weight:bold;">🟢 الهدف TP</div>
+                        <div style="font-size:19px; font-weight:900; color:#4ade80; direction:ltr;">{format_price(s['tp'])}</div>
+                    </div>
+                    <div style="background-color:rgba(239,68,68,0.15); border:1px solid #ef4444; border-radius:10px; padding:10px;">
+                        <div style="font-size:13px; color:#fca5a5; font-weight:bold;">🔴 الوقف SL</div>
+                        <div style="font-size:19px; font-weight:900; color:#f87171; direction:ltr;">{format_price(s['sl'])}</div>
+                    </div>
+                </div>
+            </div>
+            """,
+            unsafe_allow_html=True
+        )
 else:
-    rsi_len = st.session_state.get("rsi_div_len", 14)
-    lookback = st.session_state.get("div_lb", 30)
-    tf = st.session_state.get("tf_div", "15m")
-    sl_m = st.session_state.get("sl_div", 0.0)
-    rr = st.session_state.get("rr_div", 3.0)
-
-mdata, errs = get_yf_data(COINS_MAP, tf)
-tdf, open_pnl, open_count = backtest_green_div_support(mdata, rsi_len, lookback, sl_m, rr)
-
-tot = tdf["pnl"].sum() if not tdf.empty else 0.0
-cnt = len(tdf)
-wr = (len(tdf[tdf["pnl"] > 0]) / cnt * 100) if cnt > 0 else 0.0
-c_cls = "profit" if tot > 0 else ""
-n_cls = "pos" if tot > 0 else ""
-sgn = "+" if tot > 0 else ("-" if tot < 0 else "")
-open_sgn = "+" if open_pnl > 0 else ("-" if open_pnl < 0 else "")
-
-top_box.markdown(f"""
-<div class="main-card {c_cls}">
-    <div class="sub-text">صافي ربح شهر نوفمبر 2026 (UTC) • 14 عملة حلال • فريم {tf}</div>
-    <div class="big-num {n_cls}">{sgn}${abs(tot):.2f}</div>
-    <div class="sub-text">{cnt} صفقة مغلقة • نسبة النجاح {wr:.0f}% • عائم ({open_count} مفتوحة): {open_sgn}${abs(open_pnl):.2f}</div>
-</div>
-""", unsafe_allow_html=True)
-
-def wk_pnl(d1, d2):
-    return 0.0 if tdf.empty else tdf.loc[(tdf["time"].dt.day >= d1) & (tdf["time"].dt.day <= d2), "pnl"].sum()
-
-def wk_html(title, val):
-    cls = "loss" if val < 0 else ("profit" if val > 0 else "")
-    return f'<div class="week-card {cls}"><div class="sub-text">{title}</div><b>${val:.2f}</b></div>'
-
-col1, col2, col3 = st.columns(3)
-col1.markdown(wk_html("الأسبوع 1 (1–7)", wk_pnl(1, 7)), unsafe_allow_html=True)
-col2.markdown(wk_html("الأسبوع 2 (8–14)", wk_pnl(8, 14)), unsafe_allow_html=True)
-col3.markdown(wk_html("الأسبوع 3 (15–21)", wk_pnl(15, 21)), unsafe_allow_html=True)
-
-col4, col5 = st.columns(2)
-col4.markdown(wk_html("الأسبوع 4 (22–28)", wk_pnl(22, 28)), unsafe_allow_html=True)
-col5.markdown(wk_html("الأسبوع 5 (29–30)", wk_pnl(29, 31)), unsafe_allow_html=True)
-
-st.warning(f"تعذّر جلب: {', '.join(errs)}") if errs else None
-st.caption(f"آخر تحديث: {datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M')} UTC • بيانات yfinance الحقيقية")
+    st.markdown(
+        """
+        <div style="border:1px dashed #64748b; border-radius:12px; padding:24px; text-align:center; color:#94a3b8; font-size:17px; font-weight:bold;">
+            ⏳ لا توجد توصيات مطابقة للشروط حالياً على فريم الساعة.
+        </div>
+        """,
+        unsafe_allow_html=True
+    )
