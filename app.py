@@ -4,7 +4,7 @@ import pandas as pd
 import numpy as np
 from datetime import datetime, timezone
 
-st.set_page_config(page_title="استراتيجية EMA 9 × VWAP — بيانات yfinance الحقيقية", layout="centered")
+st.set_page_config(page_title="استراتيجية الدايفرجنس والدعم الأخضر — سبوت العملات الحلال", layout="centered")
 
 st.markdown("""
 <style>
@@ -20,9 +20,9 @@ st.markdown("""
 </style>
 """, unsafe_allow_html=True)
 
-st.markdown("<h2 style='text-align: center;'>📈 استراتيجية EMA 9 × VWAP — سبوت العملات الحلال</h2>", unsafe_allow_html=True)
+st.markdown("<h2 style='text-align: center;'>🟢 الدايفرجنس الأخضر + الدعم الأخضر — سبوت العملات الحلال</h2>", unsafe_allow_html=True)
 
-# ربط اسم الزوج المعروض برمزه الحقيقي الموثق في yfinance
+# 14 عملة رقمية حلال قوية التذبذب وموثقة في yfinance
 COINS_MAP = {
     "SOL/USDT": "SOL-USD",
     "SUI/USDT": "SUI20947-USD",
@@ -32,113 +32,125 @@ COINS_MAP = {
     "FET/USDT": "FET-USD",
     "TAO/USDT": "TAO22974-USD",
     "AVAX/USDT": "AVAX-USD",
-    "NEAR/USDT": "NEAR-USD"
+    "NEAR/USDT": "NEAR-USD",
+    "SEI/USDT": "SEI-USD",
+    "ICP/USDT": "ICP-USD",
+    "LINK/USDT": "LINK-USD",
+    "GRT/USDT": "GRT6719-USD",
+    "APT/USDT": "APT21794-USD"
 }
+
+def calc_rsi(close_arr, period=14):
+    delta = np.diff(close_arr, prepend=close_arr[0])
+    gain = np.where(delta > 0, delta, 0.0)
+    loss = np.where(delta < 0, -delta, 0.0)
+    avg_gain = pd.Series(gain).ewm(alpha=1/period, min_periods=period, adjust=False).mean().to_numpy()
+    avg_loss = pd.Series(loss).ewm(alpha=1/period, min_periods=period, adjust=False).mean().to_numpy()
+    rs = np.divide(avg_gain, avg_loss, out=np.zeros_like(avg_gain), where=avg_loss != 0)
+    return 100.0 - (100.0 / (1.0 + rs))
 
 @st.cache_data(ttl=300, show_spinner=False)
 def get_yf_data(coins_map, tf):
     tickers = list(coins_map.values())
     rev_map = {v: k for k, v in coins_map.items()}
-    # جلب بيانات كافية لتغطية شهر نوفمبر بالكامل على فريمات 5m و 15m و 30m
-    period = "35d"
     out = {}
     errs = []
-
     try:
-        raw = yf.download(tickers, period=period, interval=tf, group_by="ticker", progress=False, threads=True)
+        raw = yf.download(tickers, period="35d", interval=tf, group_by="ticker", progress=False, threads=True)
         for yf_sym in tickers:
-            display_name = rev_map[yf_sym]
+            name = rev_map[yf_sym]
             try:
                 df = raw[yf_sym].dropna() if len(tickers) > 1 else raw.dropna()
-                if len(df) < 30:
-                    errs.append(display_name)
+                if len(df) < 40:
+                    errs.append(name)
                     continue
                 if df.index.tzinfo is None:
                     df.index = df.index.tz_localize("UTC")
-
-                times = df.index
                 o = df["Open"].to_numpy(dtype=float)
                 h = df["High"].to_numpy(dtype=float)
                 l = df["Low"].to_numpy(dtype=float)
                 c = df["Close"].to_numpy(dtype=float)
-                v = df["Volume"].to_numpy(dtype=float)
-
-                # حساب VWAP اليومي (يتجدد كل يوم UTC)
-                tp = (h + l + c) / 3.0
-                df_v = pd.DataFrame({"tp_v": tp * v, "v": v, "day": times.date})
-                vwap = (df_v.groupby("day")["tp_v"].cumsum() / df_v.groupby("day")["v"].cumsum().replace(0, np.nan)).to_numpy()
-
-                # حساب ATR
                 pc = np.roll(c, 1)
                 pc[0] = c[0]
                 tr = np.maximum(h - l, np.maximum(np.abs(h - pc), np.abs(l - pc)))
                 atr = pd.Series(tr).rolling(14).mean().to_numpy()
-
-                out[display_name] = (times, o, h, l, c, vwap, atr)
+                out[name] = (df.index, o, h, l, c, atr)
             except Exception:
-                errs.append(display_name)
+                errs.append(name)
     except Exception:
         errs = list(coins_map.keys())
-
     return out, errs
 
-def backtest_ema_vwap_sr(data, ema_len, sr_lookback):
+def backtest_green_div_support(data, rsi_len, lookback, sl_m, rr):
     now = datetime.now(timezone.utc)
     start_m = datetime(now.year, now.month, 1, tzinfo=timezone.utc)
     trades = []
     open_pnl = 0.0
     open_count = 0
 
-    for sym, (times, opn, high, low, close, vwap, atr) in data.items():
-        if len(close) < max(ema_len + 15, sr_lookback + 5):
+    for sym, (times, opn, high, low, close, atr) in data.items():
+        if len(close) < max(rsi_len + 20, lookback + 10):
             continue
 
-        ema = pd.Series(close).ewm(span=ema_len, adjust=False).mean().to_numpy()
+        rsi = calc_rsi(close, rsi_len)
         in_pos = False
         ep = sl = tp = 0.0
-        cross_high = 0.0
-        waiting_breakout = False
 
-        for i in range(sr_lookback, len(close)):
-            if np.isnan(vwap[i]) or np.isnan(vwap[i - 1]) or np.isnan(atr[i]):
+        for i in range(lookback, len(close)):
+            if np.isnan(atr[i]) or np.isnan(rsi[i]):
                 continue
 
-            crossed_up = (ema[i - 1] <= vwap[i - 1]) and (ema[i] > vwap[i])
-            clear_gap = (ema[i] - vwap[i]) >= (atr[i] * 0.08)
-            price_above_both = (close[i] > ema[i]) and (close[i] > vwap[i])
-
             if not in_pos:
-                if crossed_up and price_above_both:
-                    cross_high = high[i]
-                    waiting_breakout = True
-                elif waiting_breakout:
-                    if (ema[i] > vwap[i]) and clear_gap and price_above_both and (high[i] > cross_high) and times[i] >= start_m:
-                        ep = max(cross_high, opn[i])
+                if times[i] < start_m or atr[i] <= 0:
+                    continue
 
-                        # 1. ستوب لوس أدنى من الدعم السابق
-                        prev_support = np.min(low[i - sr_lookback:i])
-                        sl = prev_support - (atr[i] * 0.15)
-                        if sl >= ep:
-                            sl = ep - (atr[i] * 1.0)
+                # 1. تحديد منطقة الدعم الخضراء السابقة (أدنى قاع ضمن نافذة البحث قبل آخر 3 شموع)
+                sup_window_low = low[i - lookback:i - 3]
+                sup_window_rsi = rsi[i - lookback:i - 3]
+                if len(sup_window_low) < 5:
+                    continue
 
-                        # 2. الهدف أقرب مقاومة قادمة
-                        res_window = high[max(0, i - sr_lookback * 2):i]
-                        higher_peaks = res_window[res_window >= ep + (atr[i] * 0.5)]
-                        if len(higher_peaks) > 0:
-                            tp = float(np.min(higher_peaks))
-                        else:
-                            tp = ep + ((ep - sl) * 2.0)
+                min_idx = int(np.argmin(sup_window_low))
+                support_low = sup_window_low[min_idx]
+                support_rsi = sup_window_rsi[min_idx]
 
-                        in_pos = True
-                        waiting_breakout = False
-                    elif ema[i] <= vwap[i]:
-                        waiting_breakout = False
+                # نطاق منطقة الدعم الخضراء (سمك المنطقة = 0.6 ATR)
+                zone_top = support_low + (atr[i] * 0.6)
+                zone_bottom = support_low - (atr[i] * 0.3)
+
+                # 2. السعر يلامس منطقة الدعم الخضراء بقاع أدنى أو مساوٍ للدعم
+                curr_low = min(low[i], low[i - 1])
+                curr_rsi = min(rsi[i], rsi[i - 1])
+                in_green_support = (curr_low <= zone_top) and (curr_low >= zone_bottom)
+
+                # 3. الدايفرجنس الإيجابي الأخضر: السعر عند/أدنى الدعم بينما RSI أعلى من قاع RSI السابق
+                green_divergence = (curr_low <= support_low + (atr[i] * 0.15)) and (curr_rsi > support_rsi + 2.0) and (support_rsi < 45.0)
+
+                # 4. تأكيد الارتداد بشمعة شراء خضراء
+                bull_bounce = (close[i] > opn[i]) and (close[i] > zone_top * 0.998)
+
+                if in_green_support and green_divergence and bull_bounce:
+                    ep = close[i]
+                    if sl_m > 0:
+                        dist = atr[i] * sl_m
+                        sl = ep - dist
+                    else:
+                        # إذا كان ATR SL = 0 يكون الوقف أسفل منطقة الدعم الخضراء مباشرة كما في الصورة
+                        sl = zone_bottom - (atr[i] * 0.1)
+                        dist = max(ep - sl, atr[i] * 0.5)
+
+                    tp = ep + (dist * rr) if rr > 0 else float("inf")
+                    in_pos = True
             else:
                 if low[i] <= sl:
                     trades.append((sym, times[i], -100.0 * ((ep - sl) / ep)))
                     in_pos = False
-                elif high[i] >= tp:
+                elif tp < float("inf") and high[i] >= tp:
                     trades.append((sym, times[i], 100.0 * ((tp - ep) / ep)))
+                    in_pos = False
+                elif tp == float("inf") and rsi[i] >= 70.0:
+                    # إذا كان R:R = 0 يتم جني الربح عند وصول RSI إلى منطقة التشبع الشرائي 70
+                    trades.append((sym, times[i], 100.0 * ((close[i] - ep) / ep)))
                     in_pos = False
 
         if in_pos:
@@ -152,19 +164,25 @@ top_box = st.empty()
 show_cfg = st.checkbox("⚙️ إظهار الإعدادات")
 if show_cfg:
     box = st.container(border=True)
-    box.markdown("#### 🛠️ إعدادات استراتيجية EMA × VWAP (دعم ومقاومة)")
+    box.markdown("#### 🛠️ إعدادات الدايفرجنس الأخضر + الدعم الأخضر")
 
-    c1, c2, c3 = box.columns(3)
-    ema_len = c1.number_input("رقم متوسط EMA", min_value=2, max_value=200, value=9, step=1, key="ema_yf_len")
-    tf = c2.selectbox("الفريم", ["5m", "15m", "30m"], index=1, key="tf_yf")
-    sr_lb = c3.number_input("شموع الدعم والمقاومة", min_value=10, max_value=200, value=30, step=5, key="sr_yf_lb")
+    r1a, r1b = box.columns(2)
+    rsi_len = r1a.number_input("إعداد مؤشر RSI", min_value=2, max_value=50, value=14, step=1, key="rsi_div_len")
+    lookback = r1b.number_input("نطاق الدعم والدايفرجنس (شموع)", min_value=10, max_value=120, value=30, step=5, key="div_lb")
+
+    r2a, r2b, r2c = box.columns(3)
+    tf = r2a.selectbox("الفريم", ["5m", "15m", "30m"], index=1, key="tf_div")
+    sl_m = r2b.number_input("ATR SL (0 - 6)", min_value=0.0, max_value=6.0, value=0.0, step=0.1, key="sl_div")
+    rr = r2c.number_input("R : R (0 - 6)", min_value=0.0, max_value=6.0, value=3.0, step=0.1, key="rr_div")
 else:
-    ema_len = st.session_state.get("ema_yf_len", 9)
-    tf = st.session_state.get("tf_yf", "15m")
-    sr_lb = st.session_state.get("sr_yf_lb", 30)
+    rsi_len = st.session_state.get("rsi_div_len", 14)
+    lookback = st.session_state.get("div_lb", 30)
+    tf = st.session_state.get("tf_div", "15m")
+    sl_m = st.session_state.get("sl_div", 0.0)
+    rr = st.session_state.get("rr_div", 3.0)
 
 mdata, errs = get_yf_data(COINS_MAP, tf)
-tdf, open_pnl, open_count = backtest_ema_vwap_sr(mdata, ema_len, sr_lb)
+tdf, open_pnl, open_count = backtest_green_div_support(mdata, rsi_len, lookback, sl_m, rr)
 
 tot = tdf["pnl"].sum() if not tdf.empty else 0.0
 cnt = len(tdf)
@@ -176,7 +194,7 @@ open_sgn = "+" if open_pnl > 0 else ("-" if open_pnl < 0 else "")
 
 top_box.markdown(f"""
 <div class="main-card {c_cls}">
-    <div class="sub-text">صافي ربح شهر نوفمبر 2026 (UTC) • EMA {ema_len} × VWAP • فريم {tf}</div>
+    <div class="sub-text">صافي ربح شهر نوفمبر 2026 (UTC) • 14 عملة حلال • فريم {tf}</div>
     <div class="big-num {n_cls}">{sgn}${abs(tot):.2f}</div>
     <div class="sub-text">{cnt} صفقة مغلقة • نسبة النجاح {wr:.0f}% • عائم ({open_count} مفتوحة): {open_sgn}${abs(open_pnl):.2f}</div>
 </div>
@@ -201,7 +219,7 @@ col4.markdown(wk_html("الأسبوع 4 (22–28)", wk_pnl(22, 28)), unsafe_allo
 col5.markdown(wk_html("الأسبوع 5 (29–30)", wk_pnl(29, 31)), unsafe_allow_html=True)
 
 if not tdf.empty:
-    with st.expander("📊 ترتيب أداء العملات الـ 9 (اضغط للعرض)"):
+    with st.expander("📊 ترتيب أداء العملات الـ 14 (اضغط للعرض)"):
         summary = tdf.groupby("coin").agg(
             الصفقات=("pnl", "count"),
             الربح_الصافي=("pnl", "sum")
@@ -210,6 +228,3 @@ if not tdf.empty:
         st.dataframe(summary, use_container_width=True)
 
 if errs:
-    st.warning(f"تعذّر جلب: {', '.join(errs)}")
-
-st.caption(f"آخر تحديث: {datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M')} UTC • بيانات yfinance الحقيقية")
