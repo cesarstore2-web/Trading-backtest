@@ -50,26 +50,6 @@ ARABIC_MONTHS = {
     9: "سبتمبر", 10: "أكتوبر", 11: "نوفمبر", 12: "ديسمبر"
 }
 
-# ---------- القيم الافتراضية (نفس إعداداتك الرابحة، والفلاتر مطفأة) ----------
-timeframe = "1h"
-min_buy_ratio = 80
-zone_lookback = 100
-atr_len = 13
-atr_mult = 2.3
-rr_ratio = 2.3
-vol_mult = 0.8
-
-use_trend = False
-trend_len = 200
-use_btc = False
-btc_len = 50
-use_be = False
-be_trigger = 1.0
-use_bigc = False
-bigc_x = 1.5
-use_cool = False
-cool_bars = 8
-
 st.markdown("<h2 style='text-align:center; margin-bottom:14px;'>📈 ماسح ضغط الشراء والدعوم — العملات الحلال</h2>", unsafe_allow_html=True)
 
 monthly_card_placeholder = st.empty()
@@ -84,44 +64,19 @@ with st.expander("⚙️ الإعدادات", expanded=False):
         zone_lookback = st.number_input("نطاق البحث عن الدعوم:", 15, 200, 100, 5)
     r1, r2, r3 = st.columns(3)
     with r1:
-        atr_len = st.number_input("ATR Length", 2, 100, 13, 1)
+        atr_len = st.number_input("ATR Length", 2, 100, 15, 1)
     with r2:
         atr_mult = st.number_input("ATR Multiplier (SL)", 0.1, 10.0, 2.3, 0.1)
     with r3:
-        rr_ratio = st.number_input("Risk-to-Reward (1:X)", 0.1, 10.0, 2.3, 0.1)
+        rr_ratio = st.number_input("Risk-to-Reward (1:X)", 0.1, 10.0, 2.4, 0.1)
 
-    st.markdown("**🛡️ فلاتر تقليل الخسارة**")
-    vol_mult = st.number_input("معامل الحجم (× المتوسط)", 0.5, 3.0, 0.8, 0.1)
-
-    f1, f2 = st.columns(2)
-    with f1:
-        use_trend = st.checkbox("فلتر الاتجاه (فوق EMA)", value=False)
-    with f2:
-        trend_len = st.number_input("طول EMA الاتجاه", 20, 400, 200, 10)
-
-    f3, f4 = st.columns(2)
-    with f3:
-        use_btc = st.checkbox("فلتر BTC (فوق EMA)", value=False)
-    with f4:
-        btc_len = st.number_input("طول EMA للبيتكوين", 10, 200, 50, 5)
-
-    f5, f6 = st.columns(2)
-    with f5:
-        use_be = st.checkbox("Breakeven (نقل SL للدخول)", value=False)
-    with f6:
-        be_trigger = st.number_input("تفعيل عند +R", 0.3, 3.0, 1.0, 0.1)
-
-    f7, f8 = st.columns(2)
-    with f7:
-        use_bigc = st.checkbox("تجاهل الشمعة الكبيرة", value=False)
-    with f8:
-        bigc_x = st.number_input("أقصى مدى (× ATR)", 0.5, 5.0, 1.5, 0.1)
-
-    f9, f10 = st.columns(2)
-    with f9:
-        use_cool = st.checkbox("فترة تهدئة بعد SL", value=False)
-    with f10:
-        cool_bars = st.number_input("عدد الشموع", 1, 48, 8, 1)
+    st.markdown("**🛡️ الفلتر**")
+    vol_mult = st.number_input("معامل الحجم (× المتوسط)", 0.5, 3.0, 1.0, 0.1)
+    b1, b2 = st.columns(2)
+    with b1:
+        use_be = st.checkbox("Breakeven (نقل SL للدخول)", value=True)
+    with b2:
+        be_trigger = st.number_input("تفعيل عند +R", 0.3, 3.0, 0.9, 0.1)
 
 
 def calc_atr(df, length):
@@ -172,23 +127,6 @@ def get_style_colors(val, neutral_bg="rgba(148, 163, 184, 0.10)", neutral_brd="#
     return "#e2e8f0", neutral_bg, neutral_brd
 
 
-def prepare(df, btc_df, cfg):
-    df = df.copy()
-    df['ATR'] = calc_atr(df, cfg['atr_len'])
-    df['Vol_MA'] = df['Volume'].rolling(window=10).mean()
-    df['EMA_T'] = df['Close'].ewm(span=cfg['trend_len'], adjust=False).mean()
-
-    df['BTC_bull'] = 1.0
-    if btc_df is not None and not btc_df.empty:
-        b = btc_df.copy()
-        b['E'] = b['Close'].ewm(span=cfg['btc_len'], adjust=False).mean()
-        s = (b['Close'] > b['E']).astype(float)
-        s.index = b['Open_time']
-        s = s[~s.index.duplicated(keep='last')]
-        df['BTC_bull'] = df['Open_time'].map(s).fillna(1.0)
-    return df
-
-
 def check_signal(df, pos, cfg):
     """يفحص شمعة واحدة (موضعها pos) ويعيد بيانات الإشارة أو None"""
     lookback = cfg['lookback']
@@ -199,7 +137,6 @@ def check_signal(df, pos, cfg):
         return None
 
     o, h, l, c, v = float(row['Open']), float(row['High']), float(row['Low']), float(row['Close']), float(row['Volume'])
-    atr = float(row['ATR'])
     c_range = h - l
     buy_ratio = ((c - l) / c_range * 100.0) if (c_range > 0 and v > 0) else 50.0
 
@@ -210,28 +147,22 @@ def check_signal(df, pos, cfg):
     if not (l <= sup * 1.005 and c >= sup):
         return None
 
-    sl_dist = atr * cfg['atr_mult']
+    sl_dist = float(row['ATR']) * cfg['atr_mult']
     if sl_dist <= 0:
-        return None
-
-    # ----- الفلاتر -----
-    if cfg['use_trend'] and c < float(row['EMA_T']):
-        return None
-    if cfg['use_btc'] and float(row['BTC_bull']) < 0.5:
-        return None
-    if cfg['use_bigc'] and c_range > cfg['bigc_x'] * atr:
         return None
 
     return dict(buy_ratio=round(buy_ratio, 1), entry=c, sl_dist=sl_dist, time=str(row['Open_time']))
 
 
-def analyze_coin(df, btc_df, name, cfg, month_start):
+def analyze_coin(df, name, cfg, month_start):
     min_bars = max(cfg['lookback'], cfg['atr_len']) + 5
     empty_wk = {1: 0.0, 2: 0.0, 3: 0.0, 4: 0.0, 5: 0.0}
     if len(df) < min_bars:
         return 0, 0, 0, 0.0, 0.0, empty_wk, None
 
-    df = prepare(df, btc_df, cfg)
+    df = df.copy()
+    df['ATR'] = calc_atr(df, cfg['atr_len'])
+    df['Vol_MA'] = df['Volume'].rolling(window=10).mean()
     rr = cfg['rr']
 
     # ----- التوصية الحالية -----
@@ -289,7 +220,7 @@ def analyze_coin(df, btc_df, name, cfg, month_start):
                     realized_profit += pnl
                     wk_profits[wk_idx] += pnl
                     closed = True
-                    i = j + (cfg['cool_bars'] if (cfg['use_cool'] and not be_active) else 0)
+                    i = j
                     break
 
                 if float(fut['High']) >= tp:
@@ -321,11 +252,7 @@ month_name_ar = ARABIC_MONTHS[now_utc.month]
 cfg = dict(
     buy_req=int(min_buy_ratio), lookback=int(zone_lookback), atr_len=int(atr_len),
     atr_mult=float(atr_mult), rr=float(rr_ratio), vol_mult=float(vol_mult),
-    use_trend=use_trend, trend_len=int(trend_len),
-    use_btc=use_btc, btc_len=int(btc_len),
     use_be=use_be, be_trigger=float(be_trigger),
-    use_bigc=use_bigc, bigc_x=float(bigc_x),
-    use_cool=use_cool, cool_bars=int(cool_bars),
 )
 
 tot_w, tot_l, tot_be = 0, 0, 0
@@ -336,11 +263,6 @@ failed_coins = []
 last_candle_str = ""
 
 with st.spinner("جاري تحديث البيانات..."):
-    try:
-        btc_data = fetch_yf_data("BTC-USD", timeframe)
-    except Exception:
-        btc_data = pd.DataFrame()
-
     for ticker, name in HALAL_COINS.items():
         try:
             df_k = fetch_yf_data(ticker, timeframe)
@@ -350,7 +272,7 @@ with st.spinner("جاري تحديث البيانات..."):
             if not last_candle_str and len(df_k) >= 2:
                 last_candle_str = df_k.iloc[-2]['Open_time'].strftime("%d-%m-%Y %H:%M UTC")
 
-            w, l, be_c, r_prof, f_prof, w_profs, sig = analyze_coin(df_k, btc_data, name, cfg, month_start_utc)
+            w, l, be_c, r_prof, f_prof, w_profs, sig = analyze_coin(df_k, name, cfg, month_start_utc)
             tot_w += w
             tot_l += l
             tot_be += be_c
@@ -384,14 +306,7 @@ win_rate = (tot_w / total_trades * 100.0) if total_trades > 0 else 0.0
 net_total = tot_realized + tot_floating
 txt_col, bg_col, brd_col = get_style_colors(net_total)
 
-active = []
-if use_trend: active.append(f"EMA{int(trend_len)}")
-if use_btc: active.append(f"BTC EMA{int(btc_len)}")
-if use_be: active.append(f"BE {be_trigger}R")
-if use_bigc: active.append(f"شمعة ≤{bigc_x}ATR")
-if use_cool: active.append(f"تهدئة {int(cool_bars)}")
-if vol_mult != 0.8: active.append(f"حجم ×{vol_mult}")
-filters_txt = " • ".join(active) if active else "بدون فلاتر"
+filters_txt = f"Breakeven {be_trigger}R" if use_be else "بدون فلاتر"
 
 monthly_html = (
     f"<div style='background:{bg_col}; border:2px solid {brd_col}; border-radius:14px; padding:14px; text-align:center; margin-bottom:10px;'>"
