@@ -61,9 +61,10 @@ HALAL_COINS = {
     "BTC-USD": "Bitcoin", "ETH-USD": "Ethereum", "SOL-USD": "Solana",
     "AVAX-USD": "Avalanche", "NEAR-USD": "NEAR", "SUI20947-USD": "Sui",
     "APT21794-USD": "Aptos", "INJ-USD": "Injective", "SEI-USD": "Sei",
-    "ATOM-USD": "Cosmos", "RENDER-USD": "Render", "ARB11841-USD": "Arbitrum",
+    "RENDER-USD": "Render", "ARB11841-USD": "Arbitrum",
     "DOT-USD": "Polkadot", "LINK-USD": "Chainlink", "ADA-USD": "Cardano",
-    "HBAR-USD": "Hedera"
+    "HBAR-USD": "Hedera", "XLM-USD": "Stellar", "ZEC-USD": "Zcash",
+    "XRP-USD": "XRP"
 }
 
 ARABIC_MONTHS = {
