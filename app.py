@@ -95,7 +95,7 @@ def fetch_yf_data(ticker, tf):
     if tf == "4h":
         df = df.resample('4h').agg({'Open': 'first', 'High': 'max', 'Low': 'min', 'Close': 'last', 'Volume': 'sum'}).dropna()
     df = df.reset_index()
-    first_col = df.columns[0]
+    first_col = df.columns
     df = df.rename(columns={first_col: 'Open_time'})
     return df
 
@@ -105,9 +105,16 @@ def format_price(p):
 def format_usd(val):
     if val > 0.004:
         return f"+${val:.2f}"
-    elif val < -0.004:
+    if val < -0.004:
         return f"-${abs(val):.2f}"
     return "$0.00"
+
+def get_style_colors(val, neutral_bg="rgba(148, 163, 184, 0.10)", neutral_brd="#475569"):
+    if val > 0.004:
+        return "#22c55e", "rgba(34, 197, 94, 0.14)", "#16a34a"
+    if val < -0.004:
+        return "#ef4444", "rgba(239, 68, 68, 0.14)", "#991b1b"
+    return "#e2e8f0", neutral_bg, neutral_brd
 
 def analyze_coin(df, name, buy_req, lookback, a_len, a_m, rr, month_start):
     min_bars = max(lookback, a_len) + 5
@@ -142,7 +149,7 @@ def analyze_coin(df, name, buy_req, lookback, a_len, a_m, rr, month_start):
     if len(month_indices) == 0:
         return 0, 0, 0.0, 0.0, wk_profits, live_sig
 
-    start_i = max(min_bars, int(month_indices[0]))
+    start_i = max(min_bars, int(month_indices))
     total_len = len(df)
     last_close_price = float(df.iloc[-1]['Close'])
 
@@ -179,7 +186,7 @@ def analyze_coin(df, name, buy_req, lookback, a_len, a_m, rr, month_start):
                             closed = True
                             i = j
                             break
-                        elif float(fut['High']) >= tp:
+                        if float(fut['High']) >= tp:
                             win_val = TRADE_AMOUNT * ((tp - entry) / entry) - (TRADE_AMOUNT * FEE_RATE * 2)
                             wins += 1
                             realized_profit += win_val
@@ -231,12 +238,3 @@ with st.spinner("جاري تحديث البيانات..."):
                 alert_key = f"{sig['coin']}_{sig['time']}_{sig['status']}"
                 if alert_key not in st.session_state.sent_alerts:
                     msg = f"🚨 *توصية شراء ({timeframe})*\n\n🪙 *العملة:* `{sig['coin']}`\n📌 *الحالة:* {sig['status']}\n💪 *ضغط الشراء:* {sig['buy_ratio']}%\n🔵 *الدخول:* `{format_price(sig['entry'])}`\n🟢 *الهدف (TP):* `{format_price(sig['tp'])}`\n🔴 *وقف الخسارة (SL):* `{format_price(sig['sl'])}`"
-                    if send_telegram_msg(msg):
-                        st.session_state.sent_alerts.add(alert_key)
-        except Exception as e:
-            failed_coins.append(f"{name} ({e})")
-
-closed_trades = tot_w + tot_l
-win_rate = (tot_w / closed_trades * 100) if closed_trades > 0 else 0.0
-
-if tot_realized > 0.004:
