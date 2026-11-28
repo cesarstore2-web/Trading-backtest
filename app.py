@@ -4,7 +4,7 @@ import pandas as pd
 import numpy as np
 from datetime import datetime, timezone
 
-st.set_page_config(page_title="استراتيجية الفيبوناتشي — سبوت أزواج USDT", layout="centered")
+st.set_page_config(page_title="استراتيجية EMA 9 × VWAP — فريم 5m و 15m و 30m", layout="centered")
 
 st.markdown("""
 <style>
@@ -20,7 +20,7 @@ st.markdown("""
 </style>
 """, unsafe_allow_html=True)
 
-st.markdown("<h2 style='text-align: center;'>📐 استراتيجية الفيبوناتشي — سبوت أزواج USDT</h2>", unsafe_allow_html=True)
+st.markdown("<h2 style='text-align: center;'>📈 استراتيجية EMA 9 × VWAP — سبوت أزواج USDT</h2>", unsafe_allow_html=True)
 
 COINS = (
     "SOL/USDT",
@@ -37,86 +37,108 @@ COINS = (
 @st.cache_data(ttl=300, show_spinner=False)
 def get_usdt_data(coins, tf):
     exchange = ccxt.okx({"enableRateLimit": True})
-    limit = 750 if tf == "1h" else (250 if tf == "4h" else 60)
+    now = datetime.now(timezone.utc)
+    start_m = datetime(now.year, now.month, 1, tzinfo=timezone.utc)
+    since_ms = int((start_m.timestamp() - 86400) * 1000)
     out = {}
     errs = []
     for sym in coins:
         try:
-            ohlcv = exchange.fetch_ohlcv(sym, timeframe=tf, limit=limit)
-            if not ohlcv or len(ohlcv) < 30:
+            all_ohlcv = []
+            fetch_since = since_ms
+            for _ in range(12):
+                batch = exchange.fetch_ohlcv(sym, timeframe=tf, since=fetch_since, limit=1000)
+                if not batch:
+                    break
+                all_ohlcv.extend(batch)
+                fetch_since = batch[-1] + 1
+                if len(batch) < 1000:
+                    break
+
+            if len(all_ohlcv) < 30:
                 errs.append(sym)
                 continue
-            arr = np.array(ohlcv, dtype=float)
+
+            arr = np.array(all_ohlcv, dtype=float)
+            _, unique_idx = np.unique(arr[:, 0], return_index=True)
+            arr = arr[unique_idx]
+
             times = pd.to_datetime(arr[:, 0], unit="ms", utc=True)
-            o, h, l, c = arr[:, 1], arr[:, 2], arr[:, 3], arr[:, 4]
+            o, h, l, c, v = arr[:, 1], arr[:, 2], arr[:, 3], arr[:, 4], arr[:, 5]
+
+            # حساب VWAP اليومي (يتجدد كل يوم UTC)
+            tp = (h + l + c) / 3.0
+            df_v = pd.DataFrame({"tp_v": tp * v, "v": v, "day": times.date})
+            vwap = (df_v.groupby("day")["tp_v"].cumsum() / df_v.groupby("day")["v"].cumsum().replace(0, np.nan)).to_numpy()
+
+            # حساب ATR
             pc = np.roll(c, 1)
-            pc[0] = c[0]
+            pc = c
             tr = np.maximum(h - l, np.maximum(np.abs(h - pc), np.abs(l - pc)))
             atr = pd.Series(tr).rolling(14).mean().to_numpy()
-            out[sym] = (times, o, h, l, c, atr)
+
+            out[sym] = (times, o, h, l, c, vwap, atr)
         except Exception:
             errs.append(sym)
     return out, errs
 
-def backtest_fibonacci(data, fib_level, lookback, sl_m, rr):
+def backtest_ema_vwap(data, ema_len, sl_m, rr):
     now = datetime.now(timezone.utc)
     start_m = datetime(now.year, now.month, 1, tzinfo=timezone.utc)
     trades = []
     open_pnl = 0.0
     open_count = 0
 
-    for sym, (times, opn, high, low, close, atr) in data.items():
-        if len(close) <= lookback + 5:
+    for sym, (times, opn, high, low, close, vwap, atr) in data.items():
+        if len(close) < ema_len + 15:
             continue
+
+        ema = pd.Series(close).ewm(span=ema_len, adjust=False).mean().to_numpy()
         in_pos = False
         ep = sl = tp = 0.0
+        cross_high = 0.0
+        waiting_breakout = False
 
-        for i in range(lookback, len(close)):
-            if np.isnan(atr[i]):
+        for i in range(1, len(close)):
+            if np.isnan(vwap[i]) or np.isnan(vwap[i - 1]) or np.isnan(atr[i]):
                 continue
 
+            # الشرط 1: تقاطع EMA من الأسفل فوق VWAP (شمعة التقاطع)
+            crossed_up = (ema[i - 1] <= vwap[i - 1]) and (ema[i] > vwap[i])
+
+            # الشرط 2 و 3: EMA فوق VWAP بفجوة واضحة + السعر فوق الخطين
+            clear_gap = (ema[i] - vwap[i]) >= (atr[i] * 0.08)
+            price_above_both = (close[i] > ema[i]) and (close[i] > vwap[i])
+
             if not in_pos:
-                if times[i] < start_m or atr[i] <= 0:
-                    continue
-
-                # تحديد القاع والقمة ضمن نافذة الموجة السابقة
-                win_high = high[i - lookback:i]
-                win_low = low[i - lookback:i]
-                swing_high = np.max(win_high)
-                swing_low = np.min(win_low)
-                idx_high = np.argmax(win_high)
-                idx_low = np.argmin(win_low)
-
-                # التأكد من أن الموجة صاعدة (القاع حدث قبل القمة) ومداها واضح
-                if idx_low < idx_high and (swing_high - swing_low) > (atr[i] * 1.5):
-                    fib_price = swing_high - (fib_level * (swing_high - swing_low))
-                    # شرط الدخول: السعر صحح ولمس مستوى الفيبوناتشي ثم أغلقت الشمعة صاعدة فوقه
-                    touched_fib = (low[i] <= fib_price) and (low[i] > swing_low)
-                    bull_confirm = (close[i] > opn[i]) and (close[i] >= fib_price)
-
-                    if touched_fib and bull_confirm:
-                        ep = close[i]
+                if crossed_up and price_above_both:
+                    cross_high = high[i]
+                    waiting_breakout = True
+                elif waiting_breakout:
+                    # الشرط 4: الشمعة التالية تكسر قمة شمعة التقاطع
+                    if (ema[i] > vwap[i]) and clear_gap and price_above_both and (high[i] > cross_high) and times[i] >= start_m:
+                        ep = max(cross_high, opn[i])
                         if sl_m > 0:
                             dist = atr[i] * sl_m
                             sl = ep - dist
                         else:
-                            # إذا كان ATR SL = 0 يكون الوقف أسفل قاع الموجة (Swing Low)
-                            sl = swing_low
+                            sl = min(vwap[i], low[i - 1])
                             dist = max(ep - sl, atr[i] * 0.5)
 
-                        if rr > 0:
-                            tp = ep + (dist * rr)
-                        else:
-                            # إذا كان R:R = 0 يكون الهدف قمة الموجة (Swing High)
-                            tp = swing_high if swing_high > ep else ep + (dist * 1.5)
-
+                        tp = ep + (dist * rr) if rr > 0 else float("inf")
                         in_pos = True
+                        waiting_breakout = False
+                    elif ema[i] <= vwap[i]:
+                        waiting_breakout = False
             else:
-                if low[i] <= sl:
+                if sl > 0 and low[i] <= sl:
                     trades.append((sym, times[i], -100.0 * ((ep - sl) / ep)))
                     in_pos = False
-                elif high[i] >= tp:
+                elif tp < float("inf") and high[i] >= tp:
                     trades.append((sym, times[i], 100.0 * ((tp - ep) / ep)))
+                    in_pos = False
+                elif tp == float("inf") and ema[i] < vwap[i]:
+                    trades.append((sym, times[i], 100.0 * ((close[i] - ep) / ep)))
                     in_pos = False
 
         if in_pos:
@@ -130,25 +152,23 @@ top_box = st.empty()
 show_cfg = st.checkbox("⚙️ إظهار الإعدادات")
 if show_cfg:
     box = st.container(border=True)
-    box.markdown("#### 🛠️ إعدادات استراتيجية الفيبوناتشي")
+    box.markdown("#### 🛠️ إعدادات استراتيجية EMA × VWAP")
 
     r1a, r1b = box.columns(2)
-    fib_lvl = r1a.selectbox("مستوى الدخول (Fibonacci)", [0.382, 0.50, 0.618, 0.786], index=2, key="fib_lvl")
-    lookback = r1b.number_input("طول الموجة (شموع)", min_value=10, max_value=100, value=24, step=2, key="fib_lb")
+    ema_len = r1a.number_input("رقم متوسط EMA", min_value=2, max_value=200, value=9, step=1, key="ema_vwap_len")
+    tf = r1b.selectbox("الفريم (Timeframe)", ["5m", "15m", "30m"], index=1, key="tf_vwap_5_15_30")
 
-    r2a, r2b, r2c = box.columns(3)
-    tf = r2a.selectbox("الفريم", ["1h", "4h", "1d"], index=0, key="tf_fib")
-    sl_m = r2b.number_input("ATR SL (0 - 6)", min_value=0.0, max_value=6.0, value=1.5, step=0.1, key="sl_fib")
-    rr = r2c.number_input("R : R (0 - 6)", min_value=0.0, max_value=6.0, value=2.0, step=0.1, key="rr_fib")
+    r2a, r2b = box.columns(2)
+    sl_m = r2a.number_input("ATR SL (0 - 6)", min_value=0.0, max_value=6.0, value=1.5, step=0.1, key="sl_vwap")
+    rr = r2b.number_input("R : R (0 - 6)", min_value=0.0, max_value=6.0, value=2.0, step=0.1, key="rr_vwap")
 else:
-    fib_lvl = st.session_state.get("fib_lvl", 0.618)
-    lookback = st.session_state.get("fib_lb", 24)
-    tf = st.session_state.get("tf_fib", "1h")
-    sl_m = st.session_state.get("sl_fib", 1.5)
-    rr = st.session_state.get("rr_fib", 2.0)
+    ema_len = st.session_state.get("ema_vwap_len", 9)
+    tf = st.session_state.get("tf_vwap_5_15_30", "15m")
+    sl_m = st.session_state.get("sl_vwap", 1.5)
+    rr = st.session_state.get("rr_vwap", 2.0)
 
 mdata, errs = get_usdt_data(COINS, tf)
-tdf, open_pnl, open_count = backtest_fibonacci(mdata, fib_lvl, lookback, sl_m, rr)
+tdf, open_pnl, open_count = backtest_ema_vwap(mdata, ema_len, sl_m, rr)
 
 tot = tdf["pnl"].sum() if not tdf.empty else 0.0
 cnt = len(tdf)
@@ -160,7 +180,7 @@ open_sgn = "+" if open_pnl > 0 else ("-" if open_pnl < 0 else "")
 
 top_box.markdown(f"""
 <div class="main-card {c_cls}">
-    <div class="sub-text">صافي ربح شهر نوفمبر 2026 (UTC) • فيبوناتشي {fib_lvl} • فريم {tf}</div>
+    <div class="sub-text">صافي ربح شهر نوفمبر 2026 (UTC) • EMA {ema_len} × VWAP • فريم {tf}</div>
     <div class="big-num {n_cls}">{sgn}${abs(tot):.2f}</div>
     <div class="sub-text">{cnt} صفقة مغلقة • نسبة النجاح {wr:.0f}% • عائم ({open_count} مفتوحة): {open_sgn}${abs(open_pnl):.2f}</div>
 </div>
