@@ -7,6 +7,9 @@ from datetime import datetime, timezone
 
 st.set_page_config(page_title="ماسح ضغط الشراء والدعوم", layout="centered")
 
+# ضبط اتجاه الصفحة بالكامل من اليمين لليسار (RTL) مثل الصورة الثانية
+st.markdown("<style>.main .block-container { direction: rtl; text-align: right; }</style>", unsafe_allow_html=True)
+
 TRADE_AMOUNT = 100.0
 FEE_RATE = 0.001
 
@@ -109,7 +112,7 @@ def analyze_coin(df, symbol, buy_req, lookback, a_len, a_m, rr, month_start):
     if len(df) < min_bars:
         return 0, 0, 0.0, 0.0, {1: 0.0, 2: 0.0, 3: 0.0, 4: 0.0, 5: 0.0}, None
 
-    df = df.copy()
+    df = df.copy().reset_index(drop=True)
     df['ATR'] = calc_atr(df, a_len)
     df['Vol_MA'] = df['Volume'].rolling(window=10).mean()
 
@@ -134,10 +137,10 @@ def analyze_coin(df, symbol, buy_req, lookback, a_len, a_m, rr, month_start):
     wk_profits = {1: 0.0, 2: 0.0, 3: 0.0, 4: 0.0, 5: 0.0}
 
     month_indices = df.index[df['Open_time'] >= month_start].tolist()
-    if not month_indices:
+    if len(month_indices) == 0:
         return 0, 0, 0.0, 0.0, wk_profits, live_sig
 
-    start_i = max(min_bars, month_indices)
+    start_i = max(min_bars, int(month_indices))
     total_len = len(df)
     last_close_price = float(df.iloc[-1]['Close'])
 
@@ -163,7 +166,7 @@ def analyze_coin(df, symbol, buy_req, lookback, a_len, a_m, rr, month_start):
 
                     for j in range(i + 1, total_len - 1):
                         fut = df.iloc[j]
-                        close_day = fut['Open_time'].day
+                        close_day = int(fut['Open_time'].day)
                         wk_idx = min(5, ((close_day - 1) // 7) + 1)
 
                         if float(fut['Low']) <= sl:
@@ -193,7 +196,7 @@ def analyze_coin(df, symbol, buy_req, lookback, a_len, a_m, rr, month_start):
 
 now_utc = datetime.now(timezone.utc)
 month_start_utc = now_utc.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
-days_in_month = calendar.monthrange(now_utc.year, now_utc.month)
+_, days_in_month = calendar.monthrange(now_utc.year, now_utc.month)
 month_name_ar = ARABIC_MONTHS[now_utc.month]
 
 tot_w, tot_l = 0, 0
