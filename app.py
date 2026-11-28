@@ -10,7 +10,6 @@ st.set_page_config(page_title="ماسح ضغط الشراء والدعوم", lay
 TRADE_AMOUNT = 100.0
 FEE_RATE = 0.001
 
-# جلب بيانات تيليجرام من Streamlit Secrets
 TELEGRAM_BOT_TOKEN = st.secrets.get("TELEGRAM_BOT_TOKEN", "")
 TELEGRAM_CHAT_ID = st.secrets.get("TELEGRAM_CHAT_ID", "686708451")
 
@@ -21,7 +20,7 @@ def send_telegram_msg(text):
     if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
         return False
     url = f"https://telegram.org{TELEGRAM_BOT_TOKEN}/sendMessage"
-    payload = {"chat_id": TELEGRAM_CHAT_ID, "text": text, "parse_mode": "Markdown"}
+    payload = dict(chat_id=TELEGRAM_CHAT_ID, text=text, parse_mode="Markdown")
     try:
         r = requests.post(url, json=payload, timeout=10)
         return r.status_code == 200
@@ -41,7 +40,6 @@ ARABIC_MONTHS = {
     9: "سبتمبر", 10: "أكتوبر", 11: "نوفمبر", 12: "ديسمبر"
 }
 
-# القيم الافتراضية
 timeframe = "1h"
 min_buy_ratio = 80
 zone_lookback = 100
@@ -49,14 +47,11 @@ atr_len = 13
 atr_mult = 2.3
 rr_ratio = 2.3
 
-# عنوان التطبيق
 st.markdown("<h2 style='text-align:center; margin-bottom:14px;'>📈 ماسح ضغط الشراء والدعوم — العملات الحلال</h2>", unsafe_allow_html=True)
 
-# أماكن محجوزة في الأعلى لمطابقة ترتيب الصورة
 monthly_card_placeholder = st.empty()
 weeks_grid_placeholder = st.empty()
 
-# مربع إظهار الإعدادات أسفل المربعات مباشرة كما في الصورة
 show_settings = st.checkbox("⚙️ إظهار الإعدادات", value=False)
 if show_settings:
     timeframe = st.selectbox("الإطار الزمني:", ["5m", "15m", "30m", "1h", "4h"], index=3)
@@ -84,17 +79,14 @@ def calc_atr(df, length):
 @st.cache_data(ttl=300)
 def fetch_binance_klines(symbol, tf):
     url = "https://binance.com"
-    # جلب 1000 شمعة تكفي لتغطية الشهر الحالي بالكامل مع 100 شمعة سابقة للدعم
-    params = {"symbol": symbol, "interval": tf, "limit": 1000}
+    params = dict(symbol=symbol, interval=tf, limit=1000)
     try:
         r = requests.get(url, params=params, timeout=10)
         data = r.json()
         if not isinstance(data, list) or len(data) == 0:
             return pd.DataFrame()
-        df = pd.DataFrame(data, columns=[
-            'Open_time', 'Open', 'High', 'Low', 'Close', 'Volume',
-            'Close_time', 'QAV', 'Trades', 'TBBAV', 'TBQAV', 'Ignore'
-        ])
+        cols = ['Open_time', 'Open', 'High', 'Low', 'Close', 'Volume', 'Close_time', 'QAV', 'Trades', 'TBBAV', 'TBQAV', 'Ignore']
+        df = pd.DataFrame(data, columns=cols)
         for col in ['Open', 'High', 'Low', 'Close', 'Volume']:
             df[col] = df[col].astype(float)
         df['Open_time'] = pd.to_datetime(df['Open_time'], unit='ms', utc=True)
@@ -121,7 +113,6 @@ def analyze_coin(df, symbol, buy_req, lookback, a_len, a_m, rr, month_start):
     df['ATR'] = calc_atr(df, a_len)
     df['Vol_MA'] = df['Volume'].rolling(window=10).mean()
 
-    # 1. فحص التوصية الحالية (آخر شمعة مغلقة -2 والحالية -1)
     live_sig = None
     for idx, status in [(-2, "مؤكدة (مغلقة)"), (-1, "قيد التشكّل")]:
         row = df.iloc[idx]
@@ -135,19 +126,9 @@ def analyze_coin(df, symbol, buy_req, lookback, a_len, a_m, rr, month_start):
             if (row['Low'] <= sup * 1.005) and (row['Close'] >= sup):
                 sl_dist = row['ATR'] * a_m
                 if sl_dist > 0:
-                    live_sig = dict(
-                        coin=symbol.replace("USDT", "/USDT"),
-                        status=status,
-                        is_closed=(idx == -2),
-                        buy_ratio=round(buy_ratio, 1),
-                        entry=row['Close'],
-                        sl=row['Close'] - sl_dist,
-                        tp=row['Close'] + (sl_dist * rr),
-                        time=str(row['Open_time'])
-                    )
+                    live_sig = dict(coin=symbol.replace("USDT", "/USDT"), status=status, is_closed=(idx == -2), buy_ratio=round(buy_ratio, 1), entry=row['Close'], sl=row['Close'] - sl_dist, tp=row['Close'] + (sl_dist * rr), time=str(row['Open_time']))
                     break
 
-    # 2. حساب صفقات الشهر الحالي مقسمة على الأسابيع (1-7، 8-14، 15-21، 22-28، 29-31)
     wins, losses = 0, 0
     realized_profit, floating_profit = 0.0, 0.0
     wk_profits = {1: 0.0, 2: 0.0, 3: 0.0, 4: 0.0, 5: 0.0}
@@ -156,7 +137,7 @@ def analyze_coin(df, symbol, buy_req, lookback, a_len, a_m, rr, month_start):
     if not month_indices:
         return 0, 0, 0.0, 0.0, wk_profits, live_sig
 
-    start_i = max(min_bars, month_indices[0])
+    start_i = max(min_bars, month_indices)
     total_len = len(df)
     last_close_price = float(df.iloc[-1]['Close'])
 
@@ -210,10 +191,9 @@ def analyze_coin(df, symbol, buy_req, lookback, a_len, a_m, rr, month_start):
 
     return wins, losses, realized_profit, floating_profit, wk_profits, live_sig
 
-# توقيت UTC الحالي وتحديد بداية الشهر وأيامه
 now_utc = datetime.now(timezone.utc)
 month_start_utc = now_utc.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
-days_in_month = calendar.monthrange(now_utc.year, now_utc.month)[1]
+days_in_month = calendar.monthrange(now_utc.year, now_utc.month)
 month_name_ar = ARABIC_MONTHS[now_utc.month]
 
 tot_w, tot_l = 0, 0
@@ -232,10 +212,7 @@ with st.spinner("جاري تحديث البيانات من باينانس..."):
         if not last_candle_str and len(df_k) >= 2:
             last_candle_str = df_k.iloc[-2]['Open_time'].strftime("%d-%m-%Y %H:%M UTC")
 
-        w, l, r_prof, f_prof, w_profs, sig = analyze_coin(
-            df_k, sym, int(min_buy_ratio), int(zone_lookback),
-            int(atr_len), float(atr_mult), float(rr_ratio), month_start_utc
-        )
+        w, l, r_prof, f_prof, w_profs, sig = analyze_coin(df_k, sym, int(min_buy_ratio), int(zone_lookback), int(atr_len), float(atr_mult), float(rr_ratio), month_start_utc)
         tot_w += w
         tot_l += l
         tot_realized += r_prof
@@ -247,10 +224,17 @@ with st.spinner("جاري تحديث البيانات من باينانس..."):
             live_signals.append(sig)
             alert_key = f"{sig['coin']}_{sig['time']}_{sig['status']}"
             if alert_key not in st.session_state.sent_alerts:
-                msg = (
-                    f"🚨 *توصية شراء باينانس ({timeframe})*\n\n"
-                    f"🪙 *العملة:* `{sig['coin']}`\n"
-                    f"📌 *الحالة:* {sig['status']}\n"
-                    f"💪 *ضغط الشراء:* {sig['buy_ratio']}%\n"
-                    f"🔵 *الدخول:* `{format_price(sig['entry'])}`\n"
-                    f"🟢 *الهدف (TP):* `{format_price(sig['tp'])}`\n"
+                msg = f"🚨 *توصية شراء باينانس ({timeframe})*\n\n🪙 *العملة:* `{sig['coin']}`\n📌 *الحالة:* {sig['status']}\n💪 *ضغط الشراء:* {sig['buy_ratio']}%\n🔵 *الدخول:* `{format_price(sig['entry'])}`\n🟢 *الهدف (TP):* `{format_price(sig['tp'])}`\n🔴 *وقف الخسارة (SL):* `{format_price(sig['sl'])}`"
+                if send_telegram_msg(msg):
+                    st.session_state.sent_alerts.add(alert_key)
+
+closed_trades = tot_w + tot_l
+win_rate = (tot_w / closed_trades * 100) if closed_trades > 0 else 0.0
+
+if tot_realized > 0.004:
+    m_color, m_bg, m_border = "#22c55e", "rgba(34, 197, 94, 0.14)", "#16a34a"
+elif tot_realized < -0.004:
+    m_color, m_bg, m_border = "#ef4444", "rgba(239, 68, 68, 0.14)", "#991b1b"
+else:
+    m_color, m_bg, m_border = "#e2e8f0", "rgba(148, 163, 184, 0.10)", "#475569"
+
