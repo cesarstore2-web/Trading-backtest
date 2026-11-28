@@ -22,7 +22,6 @@ st.markdown("""
 
 st.markdown("<h2 style='text-align: center;'>🟢 الدايفرجنس الأخضر + الدعم الأخضر — سبوت العملات الحلال</h2>", unsafe_allow_html=True)
 
-# 14 عملة رقمية حلال قوية التذبذب وموثقة في yfinance
 COINS_MAP = {
     "SOL/USDT": "SOL-USD",
     "SUI/USDT": "SUI20947-USD",
@@ -104,7 +103,6 @@ def backtest_green_div_support(data, rsi_len, lookback, sl_m, rr):
                 if times[i] < start_m or atr[i] <= 0:
                     continue
 
-                # 1. تحديد منطقة الدعم الخضراء السابقة (أدنى قاع ضمن نافذة البحث قبل آخر 3 شموع)
                 sup_window_low = low[i - lookback:i - 3]
                 sup_window_rsi = rsi[i - lookback:i - 3]
                 if len(sup_window_low) < 5:
@@ -114,19 +112,13 @@ def backtest_green_div_support(data, rsi_len, lookback, sl_m, rr):
                 support_low = sup_window_low[min_idx]
                 support_rsi = sup_window_rsi[min_idx]
 
-                # نطاق منطقة الدعم الخضراء (سمك المنطقة = 0.6 ATR)
                 zone_top = support_low + (atr[i] * 0.6)
                 zone_bottom = support_low - (atr[i] * 0.3)
 
-                # 2. السعر يلامس منطقة الدعم الخضراء بقاع أدنى أو مساوٍ للدعم
                 curr_low = min(low[i], low[i - 1])
                 curr_rsi = min(rsi[i], rsi[i - 1])
                 in_green_support = (curr_low <= zone_top) and (curr_low >= zone_bottom)
-
-                # 3. الدايفرجنس الإيجابي الأخضر: السعر عند/أدنى الدعم بينما RSI أعلى من قاع RSI السابق
                 green_divergence = (curr_low <= support_low + (atr[i] * 0.15)) and (curr_rsi > support_rsi + 2.0) and (support_rsi < 45.0)
-
-                # 4. تأكيد الارتداد بشمعة شراء خضراء
                 bull_bounce = (close[i] > opn[i]) and (close[i] > zone_top * 0.998)
 
                 if in_green_support and green_divergence and bull_bounce:
@@ -135,7 +127,6 @@ def backtest_green_div_support(data, rsi_len, lookback, sl_m, rr):
                         dist = atr[i] * sl_m
                         sl = ep - dist
                     else:
-                        # إذا كان ATR SL = 0 يكون الوقف أسفل منطقة الدعم الخضراء مباشرة كما في الصورة
                         sl = zone_bottom - (atr[i] * 0.1)
                         dist = max(ep - sl, atr[i] * 0.5)
 
@@ -149,7 +140,6 @@ def backtest_green_div_support(data, rsi_len, lookback, sl_m, rr):
                     trades.append((sym, times[i], 100.0 * ((tp - ep) / ep)))
                     in_pos = False
                 elif tp == float("inf") and rsi[i] >= 70.0:
-                    # إذا كان R:R = 0 يتم جني الربح عند وصول RSI إلى منطقة التشبع الشرائي 70
                     trades.append((sym, times[i], 100.0 * ((close[i] - ep) / ep)))
                     in_pos = False
 
@@ -201,9 +191,7 @@ top_box.markdown(f"""
 """, unsafe_allow_html=True)
 
 def wk_pnl(d1, d2):
-    if tdf.empty:
-        return 0.0
-    return tdf.loc[(tdf["time"].dt.day >= d1) & (tdf["time"].dt.day <= d2), "pnl"].sum()
+    return 0.0 if tdf.empty else tdf.loc[(tdf["time"].dt.day >= d1) & (tdf["time"].dt.day <= d2), "pnl"].sum()
 
 def wk_html(title, val):
     cls = "loss" if val < 0 else ("profit" if val > 0 else "")
@@ -218,13 +206,5 @@ col4, col5 = st.columns(2)
 col4.markdown(wk_html("الأسبوع 4 (22–28)", wk_pnl(22, 28)), unsafe_allow_html=True)
 col5.markdown(wk_html("الأسبوع 5 (29–30)", wk_pnl(29, 31)), unsafe_allow_html=True)
 
-if not tdf.empty:
-    with st.expander("📊 ترتيب أداء العملات الـ 14 (اضغط للعرض)"):
-        summary = tdf.groupby("coin").agg(
-            الصفقات=("pnl", "count"),
-            الربح_الصافي=("pnl", "sum")
-        ).sort_values(by="الربح_الصافي", ascending=False)
-        summary["الربح_الصافي"] = summary["الربح_الصافي"].map(lambda x: f"${x:+.2f}")
-        st.dataframe(summary, use_container_width=True)
-
-if errs:
+st.warning(f"تعذّر جلب: {', '.join(errs)}") if errs else None
+st.caption(f"آخر تحديث: {datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M')} UTC • بيانات yfinance الحقيقية")
