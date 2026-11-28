@@ -4,7 +4,7 @@ import pandas as pd
 import numpy as np
 from datetime import datetime, timezone
 
-st.set_page_config(page_title="استراتيجية الشمعة الواحدة — سبوت أزواج USDT", layout="centered")
+st.set_page_config(page_title="استراتيجية الفيبوناتشي — سبوت أزواج USDT", layout="centered")
 
 st.markdown("""
 <style>
@@ -20,9 +20,8 @@ st.markdown("""
 </style>
 """, unsafe_allow_html=True)
 
-st.markdown("<h2 style='text-align: center;'>🕯️ استراتيجية الشمعة الواحدة — سبوت أزواج USDT</h2>", unsafe_allow_html=True)
+st.markdown("<h2 style='text-align: center;'>📐 استراتيجية الفيبوناتشي — سبوت أزواج USDT</h2>", unsafe_allow_html=True)
 
-# أفضل 9 عملات رقمية متوافقة شرعاً وذات تذبذب عالٍ بأزواج USDT
 COINS = (
     "SOL/USDT",
     "SUI/USDT",
@@ -44,7 +43,7 @@ def get_usdt_data(coins, tf):
     for sym in coins:
         try:
             ohlcv = exchange.fetch_ohlcv(sym, timeframe=tf, limit=limit)
-            if not ohlcv or len(ohlcv) < 20:
+            if not ohlcv or len(ohlcv) < 30:
                 errs.append(sym)
                 continue
             arr = np.array(ohlcv, dtype=float)
@@ -59,7 +58,7 @@ def get_usdt_data(coins, tf):
             errs.append(sym)
     return out, errs
 
-def backtest_single_candle(data, sl_m, rr):
+def backtest_fibonacci(data, fib_level, lookback, sl_m, rr):
     now = datetime.now(timezone.utc)
     start_m = datetime(now.year, now.month, 1, tzinfo=timezone.utc)
     trades = []
@@ -67,40 +66,59 @@ def backtest_single_candle(data, sl_m, rr):
     open_count = 0
 
     for sym, (times, opn, high, low, close, atr) in data.items():
+        if len(close) <= lookback + 5:
+            continue
         in_pos = False
         ep = sl = tp = 0.0
-        for i in range(1, len(close)):
-            if np.isnan(atr[i - 1]):
+
+        for i in range(lookback, len(close)):
+            if np.isnan(atr[i]):
                 continue
-            candle_range = high[i - 1] - low[i - 1]
-            candle_body = close[i - 1] - opn[i - 1]
-            # فلتر جودة الشمعة الواحدة: صاعدة + جسمها يمثل 45% على الأقل من مداها لتقليل الاختراق الكاذب
-            strong_bull = (candle_range > 0) and (candle_body >= 0.45 * candle_range)
-            breakout = high[i] > high[i - 1]
 
             if not in_pos:
-                if strong_bull and breakout and times[i] >= start_m and atr[i - 1] > 0:
-                    ep = high[i - 1]
-                    if sl_m > 0:
-                        dist = atr[i - 1] * sl_m
-                        sl = ep - dist
-                    else:
-                        sl = low[i - 1]
-                        dist = max(ep - sl, atr[i - 1] * 0.5)
-                    tp = ep + (dist * rr) if rr > 0 else float("inf")
-                    in_pos = True
+                if times[i] < start_m or atr[i] <= 0:
+                    continue
+
+                # تحديد القاع والقمة ضمن نافذة الموجة السابقة
+                win_high = high[i - lookback:i]
+                win_low = low[i - lookback:i]
+                swing_high = np.max(win_high)
+                swing_low = np.min(win_low)
+                idx_high = np.argmax(win_high)
+                idx_low = np.argmin(win_low)
+
+                # التأكد من أن الموجة صاعدة (القاع حدث قبل القمة) ومداها واضح
+                if idx_low < idx_high and (swing_high - swing_low) > (atr[i] * 1.5):
+                    fib_price = swing_high - (fib_level * (swing_high - swing_low))
+                    # شرط الدخول: السعر صحح ولمس مستوى الفيبوناتشي ثم أغلقت الشمعة صاعدة فوقه
+                    touched_fib = (low[i] <= fib_price) and (low[i] > swing_low)
+                    bull_confirm = (close[i] > opn[i]) and (close[i] >= fib_price)
+
+                    if touched_fib and bull_confirm:
+                        ep = close[i]
+                        if sl_m > 0:
+                            dist = atr[i] * sl_m
+                            sl = ep - dist
+                        else:
+                            # إذا كان ATR SL = 0 يكون الوقف أسفل قاع الموجة (Swing Low)
+                            sl = swing_low
+                            dist = max(ep - sl, atr[i] * 0.5)
+
+                        if rr > 0:
+                            tp = ep + (dist * rr)
+                        else:
+                            # إذا كان R:R = 0 يكون الهدف قمة الموجة (Swing High)
+                            tp = swing_high if swing_high > ep else ep + (dist * 1.5)
+
+                        in_pos = True
             else:
-                if sl > 0 and low[i] <= sl:
+                if low[i] <= sl:
                     trades.append((sym, times[i], -100.0 * ((ep - sl) / ep)))
                     in_pos = False
-                elif tp < float("inf") and high[i] >= tp:
+                elif high[i] >= tp:
                     trades.append((sym, times[i], 100.0 * ((tp - ep) / ep)))
                     in_pos = False
-                elif tp == float("inf") and close[i] < opn[i]:
-                    trades.append((sym, times[i], 100.0 * ((close[i] - ep) / ep)))
-                    in_pos = False
 
-        # حساب الربح/الخسارة العائمة للصفقات التي لا تزال مفتوحة عند آخر شمعة
         if in_pos:
             open_count += 1
             open_pnl += 100.0 * ((close[-1] - ep) / ep)
@@ -112,18 +130,25 @@ top_box = st.empty()
 show_cfg = st.checkbox("⚙️ إظهار الإعدادات")
 if show_cfg:
     box = st.container(border=True)
-    box.markdown("#### 🛠️ إعدادات استراتيجية الشمعة الواحدة")
-    c1, c2, c3 = box.columns(3)
-    tf = c1.selectbox("فريم الشمعة", ["1h", "4h", "1d"], index=0, key="tf_usdt")
-    sl_m = c2.number_input("ATR SL (0 - 6)", min_value=0.0, max_value=6.0, value=1.5, step=0.1, key="sl_usdt")
-    rr = c3.number_input("R : R (0 - 6)", min_value=0.0, max_value=6.0, value=2.0, step=0.1, key="rr_usdt")
+    box.markdown("#### 🛠️ إعدادات استراتيجية الفيبوناتشي")
+
+    r1a, r1b = box.columns(2)
+    fib_lvl = r1a.selectbox("مستوى الدخول (Fibonacci)", [0.382, 0.50, 0.618, 0.786], index=2, key="fib_lvl")
+    lookback = r1b.number_input("طول الموجة (شموع)", min_value=10, max_value=100, value=24, step=2, key="fib_lb")
+
+    r2a, r2b, r2c = box.columns(3)
+    tf = r2a.selectbox("الفريم", ["1h", "4h", "1d"], index=0, key="tf_fib")
+    sl_m = r2b.number_input("ATR SL (0 - 6)", min_value=0.0, max_value=6.0, value=1.5, step=0.1, key="sl_fib")
+    rr = r2c.number_input("R : R (0 - 6)", min_value=0.0, max_value=6.0, value=2.0, step=0.1, key="rr_fib")
 else:
-    tf = st.session_state.get("tf_usdt", "1h")
-    sl_m = st.session_state.get("sl_usdt", 1.5)
-    rr = st.session_state.get("rr_usdt", 2.0)
+    fib_lvl = st.session_state.get("fib_lvl", 0.618)
+    lookback = st.session_state.get("fib_lb", 24)
+    tf = st.session_state.get("tf_fib", "1h")
+    sl_m = st.session_state.get("sl_fib", 1.5)
+    rr = st.session_state.get("rr_fib", 2.0)
 
 mdata, errs = get_usdt_data(COINS, tf)
-tdf, open_pnl, open_count = backtest_single_candle(mdata, sl_m, rr)
+tdf, open_pnl, open_count = backtest_fibonacci(mdata, fib_lvl, lookback, sl_m, rr)
 
 tot = tdf["pnl"].sum() if not tdf.empty else 0.0
 cnt = len(tdf)
@@ -135,7 +160,7 @@ open_sgn = "+" if open_pnl > 0 else ("-" if open_pnl < 0 else "")
 
 top_box.markdown(f"""
 <div class="main-card {c_cls}">
-    <div class="sub-text">صافي ربح شهر نوفمبر 2026 (UTC) • 9 أزواج USDT حلال • فريم {tf}</div>
+    <div class="sub-text">صافي ربح شهر نوفمبر 2026 (UTC) • فيبوناتشي {fib_lvl} • فريم {tf}</div>
     <div class="big-num {n_cls}">{sgn}${abs(tot):.2f}</div>
     <div class="sub-text">{cnt} صفقة مغلقة • نسبة النجاح {wr:.0f}% • عائم ({open_count} مفتوحة): {open_sgn}${abs(open_pnl):.2f}</div>
 </div>
@@ -159,7 +184,6 @@ col4, col5 = st.columns(2)
 col4.markdown(wk_html("الأسبوع 4 (22–28)", wk_pnl(22, 28)), unsafe_allow_html=True)
 col5.markdown(wk_html("الأسبوع 5 (29–30)", wk_pnl(29, 31)), unsafe_allow_html=True)
 
-# جدول ملخص أداء كل عملة من العملات الـ 9
 if not tdf.empty:
     with st.expander("📊 ترتيب أداء العملات الـ 9 (اضغط للعرض)"):
         summary = tdf.groupby("coin").agg(
