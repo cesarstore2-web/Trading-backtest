@@ -13,6 +13,7 @@ st.set_page_config(page_title="Strategy Lab", page_icon="🧪", layout="centered
 # ───────────────────── ثوابت عامة (مخفية) ─────────────────────
 ATR_LEN = 14       # ATR بمتوسط بسيط (SMA)
 RISK_USD = 100.0   # مخاطرة ثابتة لكل صفقة: الخسارة = -100$ والربح = 100$ × R:R
+BLOCKED_WEEKDAYS = {0, 5}  # منع الدخول يوم الاثنين (0) والسبت (5) بتوقيت UTC
 ONE_TRADE_PER_COIN = False  # False = دخول كل الإشارات حتى لو كانت صفقة سابقة مفتوحة
 
 _NOW = datetime.now(timezone.utc)
@@ -25,10 +26,9 @@ TIMEFRAMES = {
 
 PAIRS = {
     "Bitcoin": "BTCUSDT", "Ethereum": "ETHUSDT", "Solana": "SOLUSDT",
-    "Avalanche": "AVAXUSDT", "NEAR": "NEARUSDT", "Sui": "SUIUSDT",
-    "Aptos": "APTUSDT", "Injective": "INJUSDT", "Sei": "SEIUSDT",
-    "Celestia": "TIAUSDT", "Render": "RENDERUSDT", "Arbitrum": "ARBUSDT",
-    "Polkadot": "DOTUSDT", "Chainlink": "LINKUSDT", "Cardano": "ADAUSDT",
+    "NEAR": "NEARUSDT", "Sui": "SUIUSDT", "Injective": "INJUSDT",
+    "Sei": "SEIUSDT", "Celestia": "TIAUSDT", "Render": "RENDERUSDT",
+    "Arbitrum": "ARBUSDT", "Chainlink": "LINKUSDT", "Cardano": "ADAUSDT",
     "Hedera": "HBARUSDT",
 }
 BASES = ["https://data-api.binance.vision", "https://api.binance.com"]
@@ -99,13 +99,13 @@ def setting_bool(label, key, default):
     return v
 
 
-ATR_SL = setting("ATR SL:", "atr_sl", 2.6, min_value=0.1, max_value=10.0, step=0.1, format="%.2f")
-RR = setting("R : R :", "rr", 2.9, min_value=0.1, max_value=10.0, step=0.1, format="%.2f")
+ATR_SL = setting("ATR SL:", "atr_sl", 2.5, min_value=0.1, max_value=10.0, step=0.1, format="%.2f")
+RR = setting("R : R :", "rr", 3.1, min_value=0.1, max_value=10.0, step=0.1, format="%.2f")
 ALLOW_SELL = setting_bool("تفعيل صفقات SELL (بيع على المكشوف)", "allow_sell", False)
 TREND_FILTER = setting_bool("تفعيل فلتر الاتجاه (شراء فوق EMA فقط، وبيع تحتها)", "trend_filter", True)
 TREND_EMA = int(setting("طول EMA لفلتر الاتجاه:", "trend_ema", 200, min_value=5, max_value=1000, step=5))
-BE_ON = setting_bool("تفعيل Breakeven (نقل الوقف إلى سعر الدخول)", "be_on", False)
-BE_R = setting("تفعيل Breakeven عند ربح (R):", "be_r", 1.0, min_value=0.1, max_value=10.0, step=0.1, format="%.1f")
+BE_ON = setting_bool("تفعيل Breakeven (نقل الوقف إلى سعر الدخول)", "be_on", True)
+BE_R = setting("تفعيل Breakeven عند ربح (R):", "be_r", 1.5, min_value=0.1, max_value=10.0, step=0.1, format="%.1f")
 BE_TRIGGER = BE_R if BE_ON else 0.0
 
 
@@ -179,27 +179,12 @@ def ema(s, n):
     return s.ewm(span=n, adjust=False).mean()
 
 
-def rsi(s, n=14):
-    d = s.diff()
-    up = d.clip(lower=0).ewm(alpha=1 / n, adjust=False).mean()
-    dn = (-d.clip(upper=0)).ewm(alpha=1 / n, adjust=False).mean()
-    return 100 - 100 / (1 + up / dn.replace(0, np.nan))
-
-
 def atr_sma(df, n):
     pc = df["close"].shift(1)
     tr = pd.concat([df["high"] - df["low"],
                     (df["high"] - pc).abs(),
                     (df["low"] - pc).abs()], axis=1).max(axis=1)
     return tr.rolling(n).mean().bfill()
-
-
-def cross_up(a, b):
-    return (a > b) & (a.shift(1) <= (b.shift(1) if isinstance(b, pd.Series) else b))
-
-
-def cross_dn(a, b):
-    return (a < b) & (a.shift(1) >= (b.shift(1) if isinstance(b, pd.Series) else b))
 
 
 def to_signals(df, buy, sell):
@@ -215,16 +200,6 @@ def to_signals(df, buy, sell):
 
 
 # ───────────────────── الاستراتيجيات (كل واحدة مستقلة) ─────────────────────
-def strat_ema_cross(df, fast=4, slow=24):
-    f, s = ema(df["close"], fast), ema(df["close"], slow)
-    return to_signals(df, cross_up(f, s), cross_dn(f, s))
-
-
-def strat_rsi_reversal(df, n=14, lo=30, hi=70):
-    r = rsi(df["close"], n)
-    return to_signals(df, cross_up(r, lo), cross_dn(r, hi))
-
-
 def strat_donchian(df, n=20):
     c = df["close"]
     hh = df["high"].rolling(n).max().shift(1)
@@ -234,125 +209,9 @@ def strat_donchian(df, n=20):
     return to_signals(df, buy, sell)
 
 
-def pivots(df, L):
-    """قمم وقيعان بيفوت بطول L على الجانبين. تُؤكَّد عند إغلاق الشمعة p+L (بدون إعادة رسم)."""
-    h, l, w = df["high"], df["low"], 2 * L + 1
-    ph = (h == h.rolling(w, center=True).max()).fillna(False).values
-    pl = (l == l.rolling(w, center=True).min()).fillna(False).values
-    return np.flatnonzero(ph), np.flatnonzero(pl)
-
-
-def strat_elliott(df, L=5, lo_r=0.382, hi_r=0.786, max_wait=60, min_atr=2.0):
-    """Elliott مبسّطة (الموجة 2 → 3): قاع A ثم قمة B ثم قاع C أعلى من A
-    بتصحيح 38.2%–78.6% من الموجة 1. الشراء عند إغلاق فوق B (بداية الموجة 3)
-    قبل كسر C. والعكس للبيع."""
-    h, l, c = df["high"].values, df["low"].values, df["close"].values
-    atr = atr_sma(df, 14).values
-    n = len(df)
-    ih, il = pivots(df, L)
-    events = sorted([(p + L, p, "H") for p in ih] + [(p + L, p, "L") for p in il])
-    buy, sell = np.zeros(n, bool), np.zeros(n, bool)
-    seq, evals, acc = [], [], []  # acc: أوقات تأكيد الأحداث التي غيّرت التسلسل فعلًا
-    for conf, p, t in events:
-        price = h[p] if t == "H" else l[p]
-        if seq and seq[-1][1] == t:
-            if (t == "H" and price > seq[-1][2]) or (t == "L" and price < seq[-1][2]):
-                seq[-1] = (p, t, price)
-            else:
-                continue
-        else:
-            seq.append((p, t, price))
-        acc.append(conf)
-        if len(seq) >= 3:
-            evals.append((len(acc) - 1, conf, seq[-3], seq[-2], seq[-1]))
-    for k, conf, A, B, C in evals:
-        if conf >= n:
-            continue
-        nxt = acc[k + 1] if k + 1 < len(acc) else n - 1
-        end = min(nxt, conf + max_wait, n - 1)
-        cc = c[conf:end + 1]
-        if C[1] == "L":  # A=قاع، B=قمة، C=قاع
-            w1 = B[2] - A[2]
-            if w1 <= 0 or C[2] <= A[2] or w1 < min_atr * atr[conf]:
-                continue
-            if not (lo_r <= (B[2] - C[2]) / w1 <= hi_r):
-                continue
-            brk, inv = np.flatnonzero(cc > B[2]), np.flatnonzero(cc < C[2])
-            if brk.size and (not inv.size or brk[0] < inv[0]):
-                buy[conf + brk[0]] = True
-        else:  # A=قمة، B=قاع، C=قمة
-            w1 = A[2] - B[2]
-            if w1 <= 0 or C[2] >= A[2] or w1 < min_atr * atr[conf]:
-                continue
-            if not (lo_r <= (C[2] - B[2]) / w1 <= hi_r):
-                continue
-            brk, inv = np.flatnonzero(cc < B[2]), np.flatnonzero(cc > C[2])
-            if brk.size and (not inv.size or brk[0] < inv[0]):
-                sell[conf + brk[0]] = True
-    return to_signals(df, buy, sell)
-
-
-def strat_sr_breakout(df, L=10):
-    """اختراق الدعم/المقاومة: المقاومة = آخر قمة بيفوت مؤكدة، الدعم = آخر قاع بيفوت مؤكد.
-    شراء عند إغلاق فوق المقاومة قادمًا من تحتها، وبيع عند إغلاق تحت الدعم."""
-    h, l = df["high"].values, df["low"].values
-    n = len(df)
-    ih, il = pivots(df, L)
-    res, sup = np.full(n, np.nan), np.full(n, np.nan)
-    for p in ih:
-        if p + L < n:
-            res[p + L] = h[p]
-    for p in il:
-        if p + L < n:
-            sup[p + L] = l[p]
-    res, sup = pd.Series(res).ffill(), pd.Series(sup).ffill()
-    c = df["close"]
-    return to_signals(df, (c > res) & (c.shift(1) <= res), (c < sup) & (c.shift(1) >= sup))
-
-
-def strat_supply_demand(df, k=1.5, max_wait=100):
-    """مناطق العرض والطلب: شمعة دفع قوية (جسم ≥ 1.5 ATR) تسبقها شمعة قاعدة.
-    منطقة الطلب = قاعدة قبل دفع صاعد، والعرض = قاعدة قبل دفع هابط.
-    الدخول عند أول عودة للمنطقة إذا أغلقت الشمعة دون كسرها."""
-    o, h, l, c = (df[x].values for x in ("open", "high", "low", "close"))
-    atr = atr_sma(df, 14).values
-    n = len(df)
-    body = c - o
-    buy, sell = np.zeros(n, bool), np.zeros(n, bool)
-    for i in np.flatnonzero(body >= k * atr):  # طلب
-        if i < 1 or i + 2 >= n or body[i - 1] >= k * atr[i - 1]:
-            continue
-        bottom, top = l[i - 1], max(o[i - 1], c[i - 1])
-        s0, e0 = i + 1, min(n, i + 1 + max_wait)
-        t = np.flatnonzero(l[s0:e0] <= top)
-        if t.size and c[s0 + t[0]] > bottom:
-            buy[s0 + t[0]] = True
-    for i in np.flatnonzero(body <= -k * atr):  # عرض
-        if i < 1 or i + 2 >= n or body[i - 1] <= -k * atr[i - 1]:
-            continue
-        bottom, top = min(o[i - 1], c[i - 1]), h[i - 1]
-        s0, e0 = i + 1, min(n, i + 1 + max_wait)
-        t = np.flatnonzero(h[s0:e0] >= bottom)
-        if t.size and c[s0 + t[0]] < top:
-            sell[s0 + t[0]] = True
-    return to_signals(df, buy, sell)
-
-
 STRATEGIES = {
-    "EMA 4/24 Cross": (lambda df: strat_ema_cross(df, 4, 24),
-                       "شراء عند تقاطع EMA 4 فوق EMA 24، وبيع عند تقاطعه تحتها."),
-    "RSI Reversal": (strat_rsi_reversal,
-                     "شراء عند عودة RSI(14) للأعلى فوق 30 بعد تشبّع بيعي، وبيع عند عودته تحت 70."),
     "Donchian Breakout 20": (strat_donchian,
                              "شراء عند إغلاق فوق أعلى قمة لآخر 20 شمعة (اختراق)، وبيع عند الإغلاق تحت أدنى قاع."),
-    "Elliott Wave 2→3": (strat_elliott,
-                         "نسخة مبسّطة وقابلة للقياس: بعد موجة 1 وتصحيح 38.2%–78.6% (موجة 2) دون كسر بدايتها، "
-                         "شراء عند اختراق قمة الموجة 1 (بداية الموجة 3). والعكس للبيع."),
-    "Support/Resistance Breakout": (strat_sr_breakout,
-                                    "شراء عند إغلاق فوق آخر مقاومة (قمة بيفوت مؤكدة)، وبيع عند إغلاق تحت آخر دعم."),
-    "Supply & Demand Zones": (strat_supply_demand,
-                              "منطقة الطلب/العرض هي شمعة القاعدة قبل دفعة قوية. شراء عند أول عودة لمنطقة الطلب "
-                              "دون كسرها، وبيع عند أول عودة لمنطقة العرض."),
 }
 
 
@@ -391,8 +250,11 @@ def simulate(df, sigs, atr, sl_mult, rr, risk_usd, allow_sell, name, trend=None,
     times = df["time"]
     n = len(df)
     out, busy = [], -1
+    step = times.iloc[1] - times.iloc[0] if n > 1 else pd.Timedelta(0)
     for s in sigs:
         i, e = s["i"], s["entry"]
+        if BLOCKED_WEEKDAYS and (s["time"] + step).weekday() in BLOCKED_WEEKDAYS:
+            continue  # لحظة الدخول = إغلاق الشمعة
         if ONE_TRADE_PER_COIN and i <= busy:
             continue
         if s["side"] == "SELL" and not allow_sell:
@@ -613,22 +475,6 @@ def render(interval, strategy, by_strategy, errors, last_candle):
         for m, v in monthly.items())
     st.markdown(rows, unsafe_allow_html=True)
 
-    # مقارنة كل الاستراتيجيات لدراستها
-    st.markdown("#### 📊 مقارنة الاستراتيجيات")
-    comp = []
-    for name in STRATEGIES:
-        X = summarize(by_strategy[name], now)
-        n_cl = X["wins"] + X["losses"] + X["be"]
-        wr = X["wins"] / (X["wins"] + X["losses"]) * 100 if (X["wins"] + X["losses"]) else 0.0
-        comp.append((name, n_cl, wr, X["realized"] + X["floating"]))
-    comp.sort(key=lambda x: -x[3])
-    html = "".join(
-        f'<div class="mrow"><span>{"👉 " if nm == strategy else ""}{nm}<br>'
-        f'<small>{n} صفقة مغلقة — نجاح {wr:.1f}%</small></span>'
-        f'<b class="{cls(t)}">{money(t)}</b></div>'
-        for nm, n, wr, t in comp)
-    st.markdown(html, unsafe_allow_html=True)
-
     st.markdown("## 🚨 التوصيات الحالية")
     if last_candle is not None:
         st.caption(f"آخر شمعة مغلقة: {last_candle.strftime('%Y-%m-%d %H:%M')} UTC")
@@ -664,10 +510,10 @@ def render(interval, strategy, by_strategy, errors, last_candle):
     render_analysis(T, now, RR)
 
 
-tf = st.radio("الفريم", list(TIMEFRAMES), format_func=lambda k: TIMEFRAMES[k][0],
-              horizontal=True, label_visibility="collapsed")
-strategy = st.selectbox("الاستراتيجية:", list(STRATEGIES))
-st.caption(STRATEGIES[strategy][1])
+tf = st.radio("الفريم", list(TIMEFRAMES), index=list(TIMEFRAMES).index("1h"),
+              format_func=lambda k: TIMEFRAMES[k][0], horizontal=True, label_visibility="collapsed")
+strategy = "Donchian Breakout 20"
+st.caption(STRATEGIES[strategy][1] + " — ممنوع الدخول يومي الاثنين والسبت (UTC).")
 
 with st.spinner("جاري جلب البيانات... (أول تشغيل قد يستغرق دقيقة، وبعدها يصبح سريعًا)"):
     by_strategy, errors, last_candle = compute(
