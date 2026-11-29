@@ -1,568 +1,246 @@
 import streamlit as st
-import yfinance as yf
+import ccxt
+import requests
 import pandas as pd
 import numpy as np
-import requests
-import calendar
-from datetime import datetime, timezone
+from datetime import datetime
+from zoneinfo import ZoneInfo
+from lightgbm import LGBMClassifier
+from sklearn.metrics import accuracy_score
 
-st.set_page_config(page_title="ماسح اختراق المقاومة", layout="centered")
-st.markdown("<style>.main .block-container { direction: rtl; text-align: right; }</style>", unsafe_allow_html=True)
+# إعداد صفحة التطبيق
+st.set_page_config(page_title="ماسح AI الشامل: كريبتو، ذهب، وبورصة الدار البيضاء", layout="wide")
 
-TRADE_AMOUNT = 100.0
-FEE_RATE = 0.001
-HISTORY_MONTHS = 12
+# ضبط التوقيت المغربي الرسمي (Africa/Casablanca)
+MOROCCO_TZ = ZoneInfo("Africa/Casablanca")
+now_ma = datetime.now(MOROCCO_TZ)
 
-try:
-    TELEGRAM_BOT_TOKEN = st.secrets.get("TELEGRAM_BOT_TOKEN", "")
-    TELEGRAM_CHAT_ID = st.secrets.get("TELEGRAM_CHAT_ID", "686708451")
-except Exception:
-    TELEGRAM_BOT_TOKEN = ""
-    TELEGRAM_CHAT_ID = "686708451"
+# التحقق من حالة جلسة بورصة الدار البيضاء (من الإثنين إلى الجمعة، 09:30 إلى 15:30 بتوقيت المغرب)
+is_weekday = now_ma.weekday() < 5
+market_open_time = now_ma.replace(hour=9, minute=30, second=0, microsecond=0)
+market_close_time = now_ma.replace(hour=15, minute=30, second=0, microsecond=0)
+is_casa_open = is_weekday and (market_open_time <= now_ma <= market_close_time)
 
-if "sent_alerts" not in st.session_state:
-    st.session_state.sent_alerts = set()
+st.title("🤖 ماسح الذكاء الاصطناعي الشامل للتوصيات")
 
+st.info(
+    f"🇲🇦 التوقيت الحالي في المغرب: **{now_ma.strftime('%Y-%m-%d %H:%M')}** | "
+    f"بورصة الدار البيضاء: **{'🟢 مفتوحة (يتم التحليل على آخر إغلاق مكتمل)' if is_casa_open else '🔴 مغلقة (تحليل على الإغلاق الرسمي)'}**"
+)
 
-def send_telegram_msg(text):
-    if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
-        return False
-    url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
-    payload = dict(chat_id=TELEGRAM_CHAT_ID, text=text, parse_mode="Markdown")
-    try:
-        r = requests.post(url, json=payload, timeout=10)
-        return r.status_code == 200
-    except Exception:
-        return False
+# 1. قائمة العملات الرقمية والذهب (فريم 4 ساعات)
+CRYPTO_GOLD_ASSETS = [
+    ("BTC/USDT", "عملة رقمية", "USDT"),
+    ("ETH/USDT", "عملة رقمية", "USDT"),
+    ("SOL/USDT", "عملة رقمية", "USDT"),
+    ("XLM/USDT", "عملة رقمية", "USDT"),
+    ("ZEC/USDT", "عملة رقمية", "USDT"),
+    ("XRP/USDT", "عملة رقمية", "USDT"),
+    ("HBAR/USDT", "عملة رقمية", "USDT"),
+    ("ADA/USDT", "عملة رقمية", "USDT"),
+    ("LTC/USDT", "عملة رقمية", "USDT"),
+    ("PAXG/USDT", "ذهب رقمي (PAXG)", "USDT"),
+    ("XAUT/USDT", "ذهب (Tether Gold)", "USDT")
+]
 
+# 2. قائمة أبرز أسهم بورصة الدار البيضاء (فريم يومي - بالدرهم المغربي)
+CASABLANCA_STOCKS = [
+    ("IAM", "اتصالات المغرب (IAM)", "MAD"),
+    ("ATW", "التجاري وفا بنك (ATW)", "MAD"),
+    ("MSA", "مرسى المغرب (MSA)", "MAD"),
+    ("AKT", "أكديطال (AKT)", "MAD"),
+    ("MNG", "مناجم (MNG)", "MAD"),
+    ("BCP", "البنك الشعبي المركزي (BCP)", "MAD"),
+    ("BOA", "بنك أفريقيا (BOA)", "MAD"),
+    ("TQM", "طاقة المغرب (TQM)", "MAD"),
+    ("LHM", "لافارج هولسيم (LHM)", "MAD"),
+    ("CSR", "كوسومار (CSR)", "MAD")
+]
 
-def format_price(p):
-    return f"{p:.4f}" if p < 10 else f"{p:.2f}"
+@st.cache_data(ttl=600)
+def fetch_crypto_gold(symbol, timeframe='4h', limit=720):
+    exchange_ids = ['kraken', 'gate', 'kucoin', 'okx', 'coinbase']
+    for ex_id in exchange_ids:
+        try:
+            if not hasattr(ccxt, ex_id):
+                continue
+            exchange = getattr(ccxt, ex_id)({'enableRateLimit': True})
+            bars = exchange.fetch_ohlcv(symbol, timeframe=timeframe, limit=limit)
+            if bars and len(bars) > 150:
+                df = pd.DataFrame(bars, columns=['timestamp', 'open', 'high', 'low', 'close', 'volume'])
+                df['timestamp'] = pd.to_datetime(df['timestamp'], unit='ms', utc=True).dt.tz_convert(MOROCCO_TZ)
+                return df, exchange.name
+        except Exception:
+            continue
+    return None, None
 
+@st.cache_data(ttl=1800)
+def fetch_casablanca_stock(ticker, market_is_open):
+    headers = {'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)'}
+    suffixes = ['.CS', '.PA'] if ticker == 'IAM' else ['.CS']
+    for suf in suffixes:
+        try:
+            hist_url = f"https://yahoo.com{ticker}{suf}?interval=1d&range=2y"
+            hr = requests.get(hist_url, headers=headers, timeout=8)
+            if hr.status_code == 200:
+                hjson = hr.json()
+                res = hjson['chart']['result'][0]
+                quote = res['indicators']['quote'][0]
+                df = pd.DataFrame({
+                    'timestamp': pd.to_datetime(res['timestamp'], unit='s', utc=True).dt.tz_convert(MOROCCO_TZ),
+                    'open': quote['open'],
+                    'high': quote['high'],
+                    'low': quote['low'],
+                    'close': quote['close'],
+                    'volume': quote['volume']
+                }).dropna()
+                if len(df) > 100:
+                    last_candle_date = df['timestamp'].iloc[-1].date()
+                    if market_is_open and last_candle_date == now_ma.date():
+                        df = df.iloc[:-1]
+                    return df, "Bourse de Casablanca"
+        except Exception:
+            continue
+    return None, None
 
-def send_alert(sig, tf):
-    alert_key = f"{sig['coin']}_{sig['time']}_{sig['status']}"
-    if alert_key in st.session_state.sent_alerts:
-        return
-    lines = [
-        f"🚨 *توصية شراء ({tf})*",
-        "",
-        f"🪙 *العملة:* `{sig['coin']}`",
-        f"💥 *النوع:* {sig['mode']}",
-        f"📌 *الحالة:* {sig['status']}",
-        f"🧱 *المقاومة:* `{format_price(sig['res'])}`",
-        f"🔵 *الدخول:* `{format_price(sig['entry'])}`",
-        f"🟢 *الهدف (TP):* `{format_price(sig['tp'])}`",
-        f"🔴 *وقف الخسارة (SL):* `{format_price(sig['sl'])}`",
-    ]
-    if send_telegram_msg("\n".join(lines)):
-        st.session_state.sent_alerts.add(alert_key)
-
-
-HALAL_COINS = {
-    "BTC-USD": "Bitcoin", "ETH-USD": "Ethereum", "SOL-USD": "Solana",
-    "AVAX-USD": "Avalanche", "NEAR-USD": "NEAR", "SUI20947-USD": "Sui",
-    "APT21794-USD": "Aptos", "INJ-USD": "Injective", "SEI-USD": "Sei",
-    "RENDER-USD": "Render", "ARB11841-USD": "Arbitrum",
-    "DOT-USD": "Polkadot", "LINK-USD": "Chainlink", "ADA-USD": "Cardano",
-    "HBAR-USD": "Hedera", "XLM-USD": "Stellar", "ZEC-USD": "Zcash",
-    "XRP-USD": "XRP"
-}
-
-ARABIC_MONTHS = {
-    1: "يناير", 2: "فبراير", 3: "مارس", 4: "أبريل",
-    5: "مايو", 6: "يونيو", 7: "يوليو", 8: "أغسطس",
-    9: "سبتمبر", 10: "أكتوبر", 11: "نوفمبر", 12: "ديسمبر"
-}
-
-st.markdown("<h2 style='text-align:center; margin-bottom:14px;'>💥 ماسح اختراق المقاومة — العملات الحلال</h2>", unsafe_allow_html=True)
-
-monthly_card_placeholder = st.empty()
-weeks_grid_placeholder = st.empty()
-
-with st.expander("⚙️ الإعدادات", expanded=False):
-    timeframe = st.selectbox("الإطار الزمني:", ["5m", "15m", "30m", "1h", "4h"], index=3)
-
-    st.markdown("**🧱 المقاومة**")
-    res_lookback = st.number_input("نطاق البحث عن المقاومة (شموع)", 5, 300, 50, 5)
-    close_mode = st.checkbox("إغلاق شمعة فوق المقاومة (وإلا يكفي اختراق الظل)", value=False)
-
-    st.markdown("**🛡️ إدارة الصفقة**")
-    r1, r2, r3 = st.columns(3)
-    with r1:
-        atr_len = st.number_input("ATR Length", 2, 100, 15, 1)
-    with r2:
-        atr_mult = st.number_input("ATR Multiplier (SL)", 0.1, 10.0, 2.3, 0.1)
-    with r3:
-        rr_ratio = st.number_input("Risk-to-Reward (1:X)", 0.1, 10.0, 2.4, 0.1)
-
-
-def calc_atr(df, length):
-    hl = df['High'] - df['Low']
-    hc = (df['High'] - df['Close'].shift()).abs()
-    lc = (df['Low'] - df['Close'].shift()).abs()
-    tr = pd.concat([hl, hc, lc], axis=1).max(axis=1)
-    return tr.ewm(alpha=1.0 / length, adjust=False).mean()
-
-
-def normalize_df(df):
-    if isinstance(df.columns, pd.MultiIndex):
-        df.columns = df.columns.get_level_values(0)
-    if df.index.tz is None:
-        df.index = df.index.tz_localize('UTC')
-    else:
-        df.index = df.index.tz_convert('UTC')
-    return df
-
-
-@st.cache_data(ttl=300)
-def fetch_yf_data(ticker, tf):
-    yf_int = "1h" if tf == "4h" else tf
-    df = yf.download(ticker, period="45d", interval=yf_int, progress=False)
-    if df is None or df.empty:
-        return pd.DataFrame()
-    df = normalize_df(df)
-    if tf == "4h":
-        df = df.resample('4h').agg({'Open': 'first', 'High': 'max', 'Low': 'min', 'Close': 'last', 'Volume': 'sum'}).dropna()
-    df = df.reset_index()
-    first_col = df.columns[0]
-    df = df.rename(columns={first_col: 'Open_time'})
-    return df
-
-
-@st.cache_data(ttl=21600, show_spinner=False)
-def fetch_yf_long(ticker):
-    """بيانات 1h طويلة (حد Yahoo حوالي 730 يوم)"""
-    df = yf.download(ticker, period="700d", interval="1h", progress=False)
-    if df is None or df.empty:
-        return pd.DataFrame()
-    df = normalize_df(df)
-    df = df.reset_index()
-    first_col = df.columns[0]
-    df = df.rename(columns={first_col: 'Open_time'})
-    return df
-
-
-def format_usd(val):
-    if val > 0.004:
-        return f"+${val:.2f}"
-    if val < -0.004:
-        return f"-${abs(val):.2f}"
-    return "$0.00"
-
-
-def get_style_colors(val, neutral_bg="rgba(148, 163, 184, 0.10)", neutral_brd="#475569"):
-    if val > 0.004:
-        return "#22c55e", "rgba(34, 197, 94, 0.14)", "#16a34a"
-    if val < -0.004:
-        return "#ef4444", "rgba(239, 68, 68, 0.14)", "#991b1b"
-    return "#e2e8f0", neutral_bg, neutral_brd
-
-
-def min_bars_for(cfg):
-    return max(cfg['lookback'], cfg['atr_len']) + 5
-
-
-def mode_label(cfg):
-    return "إغلاق شمعة فوق المقاومة" if cfg['close_mode'] else "اختراق المقاومة بالظل"
-
-
-def prepare(df, cfg):
-    """يضيف: ATR, RES (المقاومة), SIG (إشارة اختراق), ENTRY (سعر الدخول)"""
+def add_features(df):
     df = df.copy()
-    O = df['Open'].astype(float)
-    H = df['High'].astype(float)
-    C = df['Close'].astype(float)
-
-    df['ATR'] = calc_atr(df, cfg['atr_len'])
-    res = H.shift(1).rolling(cfg['lookback']).max()
-    df['RES'] = res
-
-    if cfg['close_mode']:
-        sig = C > res
-        entry = C
-    else:
-        sig = H > res
-        entry = np.maximum(res, O)
-
-    valid = res.notna() & df['ATR'].notna()
-    sig_arr = (sig & valid).values.copy()
-    sig_arr[:min_bars_for(cfg)] = False
-
-    df['SIG'] = sig_arr
-    df['ENTRY'] = entry.values
+    df['return_1'] = df['close'].pct_change(1)
+    df['return_3'] = df['close'].pct_change(3)
+    df['return_6'] = df['close'].pct_change(6)
+    
+    df['sma_10'] = df['close'].rolling(10).mean() / df['close']
+    df['sma_30'] = df['close'].rolling(30).mean() / df['close']
+    
+    delta = df['close'].diff()
+    gain = (delta.where(delta > 0, 0)).rolling(14).mean()
+    loss = (-delta.where(delta < 0, 0)).rolling(14).mean()
+    rs = gain / loss
+    df['rsi'] = 100 - (100 / (1 + rs))
+    
+    high_low = df['high'] - df['low']
+    high_close = np.abs(df['high'] - df['close'].shift())
+    low_close = np.abs(df['low'] - df['close'].shift())
+    ranges = pd.concat([high_low, high_close, low_close], axis=1)
+    true_range = np.max(ranges, axis=1)
+    df['atr'] = true_range.rolling(14).mean()
+    df['volatility'] = df['atr'] / df['close']
+    
+    df['target'] = (df['close'].shift(-1) > df['close']).astype(int)
     return df
 
-
-def run_backtest(df, cfg):
-    """يعيد (الصفقات المغلقة، الصفقة المفتوحة). كل صفقة: (سنة، شهر، يوم، ربح، نوع)
-    النوع: 0 رابحة، 1 خاسرة. صفقة واحدة مفتوحة في كل مرة لكل عملة."""
-    n = len(df)
-    SIG = df['SIG'].values
-    ATR = df['ATR'].values
-    ENTRY = df['ENTRY'].values
-    Hl = df['High'].astype(float).values.tolist()
-    Ll = df['Low'].astype(float).values.tolist()
-    Cl = df['Close'].astype(float).values.tolist()
-    yrs = df['Open_time'].dt.year.values.tolist()
-    mos = df['Open_time'].dt.month.values.tolist()
-    days = df['Open_time'].dt.day.values.tolist()
-
-    fees = TRADE_AMOUNT * FEE_RATE * 2
-    rr = cfg['rr']
-    wick_mode = not cfg['close_mode']
-    trades = []
-    open_trade = None
-    next_free = 0
-
-    for idx in np.flatnonzero(SIG).tolist():
-        if idx < next_free:
-            continue
-        if idx >= n - 1:
-            break
-        entry = float(ENTRY[idx])
-        sl_dist = float(ATR[idx]) * cfg['atr_mult']
-        if sl_dist <= 0 or entry <= 0:
-            continue
-        sl = entry - sl_dist
-        tp = entry + sl_dist * rr
-
-        # وضع الظل: نفس شمعة الاختراق تُفحص بتقدير متحفظ (الوقف أولاً)
-        if wick_mode:
-            if Ll[idx] <= sl:
-                pnl = -(TRADE_AMOUNT * (sl_dist / entry) + fees)
-                trades.append((yrs[idx], mos[idx], days[idx], pnl, 1))
-                next_free = idx + 1
-                continue
-            if Hl[idx] >= tp:
-                pnl = TRADE_AMOUNT * ((tp - entry) / entry) - fees
-                trades.append((yrs[idx], mos[idx], days[idx], pnl, 0))
-                next_free = idx + 1
-                continue
-
-        closed = False
-        for j in range(idx + 1, n - 1):
-            kind = None
-            pnl = 0.0
-            if Ll[j] <= sl:
-                kind = 1
-                pnl = -(TRADE_AMOUNT * (sl_dist / entry) + fees)
-            elif Hl[j] >= tp:
-                kind = 0
-                pnl = TRADE_AMOUNT * ((tp - entry) / entry) - fees
-
-            if kind is not None:
-                trades.append((yrs[j], mos[j], days[j], pnl, kind))
-                next_free = j + 1
-                closed = True
-                break
-
-        if not closed:
-            float_pnl = TRADE_AMOUNT * ((Cl[n - 1] - entry) / entry) - fees
-            open_trade = (df['Open_time'].iloc[idx], float_pnl)
-            break
-
-    return trades, open_trade
-
-
-def live_signal(df, name, cfg):
-    """إشارة الشمعة المغلقة الأخيرة ثم الشمعة قيد التشكّل"""
-    n = len(df)
-    rr = cfg['rr']
-    for idx, status in [(-2, "مؤكدة (مغلقة)"), (-1, "قيد التشكّل")]:
-        pos = n + idx
-        if pos < 0 or not bool(df['SIG'].iloc[pos]):
-            continue
-        entry = float(df['ENTRY'].iloc[pos])
-        sl_dist = float(df['ATR'].iloc[pos]) * cfg['atr_mult']
-        if sl_dist <= 0 or entry <= 0:
-            continue
-        sl = entry - sl_dist
-        tp = entry + sl_dist * rr
-
-        # تجاهل الإشارة إذا حُسمت صفقتها (وقف أو هدف) بعد دخولها
-        if not cfg['close_mode'] and float(df['Low'].iloc[pos]) <= sl:
-            continue
-        later = df.iloc[pos + 1:]
-        if len(later) > 0 and (float(later['Low'].min()) <= sl or float(later['High'].max()) >= tp):
-            continue
-
-        return dict(
-            coin=name, status=status, is_closed=(idx == -2),
-            mode=mode_label(cfg), res=float(df['RES'].iloc[pos]),
-            entry=entry, sl=sl, tp=tp,
-            time=str(df['Open_time'].iloc[pos])
-        )
-    return None
-
-
-def analyze_coin(df, name, cfg, month_start):
-    empty_wk = {1: 0.0, 2: 0.0, 3: 0.0, 4: 0.0, 5: 0.0}
-    if len(df) < min_bars_for(cfg) + 10:
-        return 0, 0, 0.0, 0.0, empty_wk, None
-
-    df = prepare(df, cfg)
-    live_sig = live_signal(df, name, cfg)
-    trades, open_trade = run_backtest(df, cfg)
-
-    wins, losses = 0, 0
-    realized, floating = 0.0, 0.0
-    wk_profits = dict(empty_wk)
-
-    for (y, m, d, pnl, kind) in trades:
-        if y != month_start.year or m != month_start.month:
-            continue
-        realized += pnl
-        wk_idx = min(5, ((d - 1) // 7) + 1)
-        wk_profits[wk_idx] += pnl
-        if kind == 0:
-            wins += 1
+def run_ai_model(df, symbol, label, currency, is_stock=False):
+    df = add_features(df)
+    features = ['return_1', 'return_3', 'return_6', 'sma_10', 'sma_30', 'rsi', 'volatility']
+    
+    current_row = df.iloc[-1]
+    current_candle = df.iloc[-1:][features]
+    entry_price = float(current_row['close'])
+    atr_value = float(current_row['atr'])
+    last_time_ma = current_row['timestamp'].strftime('%Y-%m-%d %H:%M')
+    
+    if np.isnan(atr_value) or atr_value == 0:
+        atr_value = entry_price * 0.015
+        
+    decimals = 2 if entry_price >= 10 else (4 if entry_price >= 0.1 else 5)
+    
+    train_df = df.iloc[:-1].dropna()
+    if len(train_df) < 80:
+        return None
+        
+    split = int(len(train_df) * 0.8)
+    X_train, y_train = train_df[features][:split], train_df['target'][:split]
+    X_test, y_test = train_df[features][split:], train_df['target'][split:]
+    
+    model = LGBMClassifier(n_estimators=120, learning_rate=0.03, max_depth=4, random_state=42, verbose=-1)
+    model.fit(X_train, y_train)
+    
+    preds = model.predict(X_test)
+    hist_acc = accuracy_score(y_test, preds) * 100
+    
+    probs = model.predict_proba(current_candle)[0]
+    prob_down = float(probs[0]) * 100
+    prob_up = float(probs[1]) * 100
+    
+    if is_stock:
+        direction = "شراء (BUY) 🟢" if prob_up >= 52 else "انتظار 🟡"
+        confidence = prob_up
+        stop_loss = round(entry_price - (1.2 * atr_value), decimals)
+        take_profit = round(entry_price + (2.0 * atr_value), decimals)
+    else:
+        if prob_up >= prob_down:
+            direction = "شراء (LONG) 🟢"
+            confidence = prob_up
+            stop_loss = round(entry_price - (1.0 * atr_value), decimals)
+            take_profit = round(entry_price + (1.5 * atr_value), decimals)
         else:
-            losses += 1
+            direction = "بيع (SHORT) 🔴"
+            confidence = prob_down
+            stop_loss = round(entry_price + (1.0 * atr_value), decimals)
+            take_profit = round(entry_price - (1.5 * atr_value), decimals)
+            
+    overall_score = round((confidence * 0.7) + (hist_acc * 0.3), 1)
+    
+    return {
+        "الأصل / الرمز": label if is_stock else symbol,
+        "السوق": "بورصة الدار البيضاء (1D)" if is_stock else f"{label} (4H)",
+        "التوصية": direction,
+        "نسبة الثقة (%)": round(confidence, 1),
+        "دقة النموذج (%)": round(hist_acc, 1),
+        "التقييم العام": overall_score,
+        "سعر الدخول": f"{round(entry_price, decimals)} {currency}",
+        "الهدف (TP)": f"{take_profit} {currency}",
+        "وقف الخسارة (SL)": f"{stop_loss} {currency}",
+        "آخر شمعة (توقيت المغرب)": last_time_ma
+    }
 
-    if open_trade is not None and open_trade[0] >= month_start:
-        floating += open_trade[1]
-
-    return wins, losses, realized, floating, wk_profits, live_sig
-
-
-def history_backtest(df, cfg):
-    """{(سنة، شهر): [صافي، رابحة، خاسرة]} — الصفقة تُنسب لشهر إغلاقها"""
-    if len(df) < min_bars_for(cfg) + 10:
-        return {}
-    df = prepare(df, cfg)
-    trades, _ = run_backtest(df, cfg)
-    results = {}
-    for (y, m, d, pnl, kind) in trades:
-        rec = results.setdefault((y, m), [0.0, 0, 0])
-        rec[0] += pnl
-        rec[kind + 1] += 1
-    return results
-
-
-@st.cache_data(ttl=21600, show_spinner=False)
-def monthly_history(cfg):
-    """صافي الربح لكل شهر (فريم 1h فقط) مجمّعاً على كل العملات"""
-    months = {}
-    failed = []
-    data_start = None
-    for ticker, name in HALAL_COINS.items():
-        try:
-            df = fetch_yf_long(ticker)
-            if df.empty:
-                failed.append(name)
-                continue
-            first_t = df['Open_time'].iloc[0]
-            if data_start is None or first_t < data_start:
-                data_start = first_t
-            res = history_backtest(df, cfg)
-            for key, rec in res.items():
-                tot = months.setdefault(key, [0.0, 0, 0])
-                for k in range(3):
-                    tot[k] += rec[k]
-        except Exception:
-            failed.append(name)
-            continue
-    return months, failed, data_start
-
-
-now_utc = datetime.now(timezone.utc)
-month_start_utc = now_utc.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
-_, days_in_month = calendar.monthrange(now_utc.year, now_utc.month)
-month_name_ar = ARABIC_MONTHS[now_utc.month]
-
-cfg = dict(
-    atr_len=int(atr_len), atr_mult=float(atr_mult), rr=float(rr_ratio),
-    lookback=int(res_lookback), close_mode=bool(close_mode),
+# --- واجهة المستخدم ---
+market_choice = st.radio(
+    "اختر نطاق الفحص:",
+    ["الكل (كريبتو + ذهب + بورصة الدار البيضاء)", "العملات الرقمية والذهب فقط (4H)", "بورصة الدار البيضاء فقط (1D)"],
+    horizontal=True
 )
 
-tot_w, tot_l = 0, 0
-tot_realized, tot_floating = 0.0, 0.0
-agg_weeks = {1: 0.0, 2: 0.0, 3: 0.0, 4: 0.0, 5: 0.0}
-live_signals = []
-failed_coins = []
-coin_stats = []
-last_candle_str = ""
+col1, col2 = st.columns(2)
+with col1:
+    min_conf = st.slider("الحد الأدنى لنسبة الثقة (%):", min_value=50, max_value=90, value=55, step=1)
+with col2:
+    min_acc = st.slider("الحد الأدنى لدقة النموذج التاريخية (%):", min_value=45, max_value=85, value=50, step=1)
 
-with st.spinner("جاري تحديث البيانات..."):
-    for ticker, name in HALAL_COINS.items():
-        try:
-            df_k = fetch_yf_data(ticker, timeframe)
-            if df_k.empty:
-                failed_coins.append(name)
-                continue
-            if not last_candle_str and len(df_k) >= 2:
-                last_candle_str = df_k.iloc[-2]['Open_time'].strftime("%d-%m-%Y %H:%M UTC")
-
-            w, l, r_prof, f_prof, w_profs, sig = analyze_coin(df_k, name, cfg, month_start_utc)
-            tot_w += w
-            tot_l += l
-            tot_realized += r_prof
-            tot_floating += f_prof
-            for k in range(1, 6):
-                agg_weeks[k] += w_profs[k]
-
-            coin_stats.append(dict(
-                name=name, w=w, l=l,
-                real=r_prof, flt=f_prof, net=r_prof + f_prof
-            ))
-
-            if sig:
-                live_signals.append(sig)
-                send_alert(sig, timeframe)
-        except Exception:
-            failed_coins.append(name)
-            continue
-
-# ---------- بطاقة الشهر ----------
-total_trades = tot_w + tot_l
-win_rate = (tot_w / total_trades * 100.0) if total_trades > 0 else 0.0
-net_total = tot_realized + tot_floating
-txt_col, bg_col, brd_col = get_style_colors(net_total)
-
-monthly_html = (
-    f"<div style='background:{bg_col}; border:2px solid {brd_col}; border-radius:14px; padding:14px; text-align:center; margin-bottom:10px;'>"
-    f"<div style='font-size:15px; color:#94a3b8;'>📅 أداء شهر {month_name_ar} {now_utc.year} — فريم {timeframe}</div>"
-    f"<div style='font-size:32px; font-weight:bold; color:{txt_col}; margin:6px 0;'>{format_usd(net_total)}</div>"
-    f"<div style='font-size:14px; color:#e2e8f0;'>✅ رابحة: {tot_w} &nbsp;|&nbsp; ❌ خاسرة: {tot_l} &nbsp;|&nbsp; 🎯 النسبة: {win_rate:.1f}%</div>"
-    f"<div style='font-size:13px; color:#94a3b8; margin-top:4px;'>محققة: {format_usd(tot_realized)} &nbsp;|&nbsp; عائمة: {format_usd(tot_floating)}</div>"
-    f"<div style='font-size:12px; color:#64748b; margin-top:4px;'>💥 {mode_label(cfg)} — نطاق {cfg['lookback']} شمعة</div>"
-    f"</div>"
-)
-monthly_card_placeholder.markdown(monthly_html, unsafe_allow_html=True)
-
-# ---------- شبكة الأسابيع ----------
-cells = ""
-for k in range(1, 6):
-    d_start = (k - 1) * 7 + 1
-    d_end = days_in_month if k == 5 else min(k * 7, days_in_month)
-    if d_start > days_in_month:
-        continue
-    t_c, b_c, br_c = get_style_colors(agg_weeks[k])
-    cells += (
-        f"<div style='flex:1; min-width:60px; background:{b_c}; border:1px solid {br_c}; border-radius:10px; padding:8px 4px; text-align:center;'>"
-        f"<div style='font-size:11px; color:#94a3b8;'>أسبوع {k}</div>"
-        f"<div style='font-size:10px; color:#64748b;'>{d_start}-{d_end}</div>"
-        f"<div style='font-size:13px; font-weight:bold; color:{t_c};'>{format_usd(agg_weeks[k])}</div>"
-        f"</div>"
-    )
-weeks_html = f"<div style='display:flex; gap:6px; flex-wrap:wrap; margin-bottom:14px;'>{cells}</div>"
-weeks_grid_placeholder.markdown(weeks_html, unsafe_allow_html=True)
-
-# ---------- التوصيات الحية ----------
-st.markdown("### 🚨 التوصيات الحالية")
-if last_candle_str:
-    st.caption(f"آخر شمعة مغلقة: {last_candle_str}")
-
-if live_signals:
-    for s in live_signals:
-        border = "#22c55e" if s['is_closed'] else "#f59e0b"
-        st.markdown(
-            f"<div style='background:rgba(148,163,184,0.08); border:2px solid {border}; border-radius:12px; padding:12px; margin-bottom:10px;'>"
-            f"<div style='font-size:18px; font-weight:bold;'>🪙 {s['coin']} <span style='font-size:13px; color:#94a3b8;'>({s['status']})</span></div>"
-            f"<div style='margin-top:6px;'>💥 النوع: <b>{s['mode']}</b></div>"
-            f"<div>🧱 المقاومة: <b>{format_price(s['res'])}</b></div>"
-            f"<div>🔵 الدخول: <b>{format_price(s['entry'])}</b></div>"
-            f"<div>🟢 الهدف (TP): <b>{format_price(s['tp'])}</b></div>"
-            f"<div>🔴 وقف الخسارة (SL): <b>{format_price(s['sl'])}</b></div>"
-            f"</div>",
-            unsafe_allow_html=True
-        )
-else:
-    st.info("لا توجد توصيات شراء حالياً.")
-
-
-# ---------- تفصيل العملات ----------
-def coin_row_html(c):
-    t_c, b_c, br_c = get_style_colors(c['net'])
-    return (
-        f"<div style='display:flex; justify-content:space-between; align-items:center; "
-        f"background:{b_c}; border:1px solid {br_c}; border-radius:10px; padding:8px 12px; margin-bottom:6px;'>"
-        f"<div>"
-        f"<div style='font-size:15px; font-weight:bold;'>🪙 {c['name']}</div>"
-        f"<div style='font-size:12px; color:#94a3b8;'>✅ {c['w']} &nbsp; ❌ {c['l']}</div>"
-        f"</div>"
-        f"<div style='text-align:left;'>"
-        f"<div style='font-size:16px; font-weight:bold; color:{t_c};'>{format_usd(c['net'])}</div>"
-        f"<div style='font-size:11px; color:#64748b;'>محققة {format_usd(c['real'])} | عائمة {format_usd(c['flt'])}</div>"
-        f"</div>"
-        f"</div>"
-    )
-
-
-def render_group(title, coins):
-    if not coins:
-        return
-    total = sum(c['net'] for c in coins)
-    st.markdown(f"**{title} ({len(coins)}) — المجموع: {format_usd(total)}**")
-    st.markdown("".join(coin_row_html(c) for c in coins), unsafe_allow_html=True)
-
-
-st.markdown("### 📊 تفصيل العملات")
-if coin_stats:
-    winners = sorted([c for c in coin_stats if c['net'] > 0.004], key=lambda x: x['net'], reverse=True)
-    losers = sorted([c for c in coin_stats if c['net'] < -0.004], key=lambda x: x['net'])
-    neutral = [c for c in coin_stats if abs(c['net']) <= 0.004]
-
-    render_group("🟢 العملات الرابحة", winners)
-    render_group("🔴 العملات الخاسرة", losers)
-    if neutral:
-        st.caption("⚪ بدون صفقات أو متعادلة: " + "، ".join(c['name'] for c in neutral))
-else:
-    st.info("لا توجد بيانات لعرض التفصيل.")
-
-
-# ---------- صافي الأشهر السابقة (1h فقط) ----------
-def month_row_html(year, month, rec):
-    net, w, l = rec
-    t_c, b_c, br_c = get_style_colors(net)
-    return (
-        f"<div style='display:flex; justify-content:space-between; align-items:center; "
-        f"background:{b_c}; border:1px solid {br_c}; border-radius:10px; padding:8px 12px; margin-bottom:6px;'>"
-        f"<div>"
-        f"<div style='font-size:15px; font-weight:bold;'>📅 {ARABIC_MONTHS[month]} {year}</div>"
-        f"<div style='font-size:12px; color:#94a3b8;'>✅ {w} &nbsp; ❌ {l}</div>"
-        f"</div>"
-        f"<div style='font-size:17px; font-weight:bold; color:{t_c};'>{format_usd(net)}</div>"
-        f"</div>"
-    )
-
-
-st.markdown("### 🗓️ صافي الربح للأشهر السابقة (فريم 1h)")
-st.caption("نفس الإعدادات الحالية، على فريم 1h دائماً. الصفقة تُنسب للشهر الذي أُغلقت فيه.")
-
-with st.spinner("جاري حساب الأشهر السابقة..."):
-    hist_months, hist_failed, hist_start = monthly_history(cfg)
-
-now_key = (now_utc.year, now_utc.month)
-hist_keys = []
-for key in hist_months:
-    if key >= now_key:
-        continue
-    m_start = datetime(key[0], key[1], 1, tzinfo=timezone.utc)
-    if hist_start is not None and m_start < hist_start:
-        continue
-    hist_keys.append(key)
-
-hist_keys = sorted(hist_keys, reverse=True)[:HISTORY_MONTHS]
-
-if hist_keys:
-    hist_total = sum(hist_months[k][0] for k in hist_keys)
-    h_col, h_bg, h_brd = get_style_colors(hist_total)
-    st.markdown(
-        f"<div style='background:{h_bg}; border:2px solid {h_brd}; border-radius:12px; padding:10px; text-align:center; margin-bottom:10px;'>"
-        f"<div style='font-size:13px; color:#94a3b8;'>مجموع {len(hist_keys)} شهر</div>"
-        f"<div style='font-size:24px; font-weight:bold; color:{h_col};'>{format_usd(hist_total)}</div>"
-        f"</div>",
-        unsafe_allow_html=True
-    )
-    rows_html = "".join(month_row_html(k[0], k[1], hist_months[k]) for k in hist_keys)
-    st.markdown(rows_html, unsafe_allow_html=True)
-else:
-    st.info("لا توجد بيانات كافية للأشهر السابقة.")
-
-if hist_failed:
-    st.caption("تعذّر جلب التاريخ الطويل لـ: " + "، ".join(hist_failed))
-
-if failed_coins:
-    st.warning("تعذّر جلب بيانات: " + "، ".join(failed_coins))
+if st.button("🚀 بدء الفحص والتحليل بالذكاء الاصطناعي", type="primary", use_container_width=True):
+    results = []
+    tasks = []
+    
+    if "الكل" in market_choice or "العملات الرقمية" in market_choice:
+        for sym, lbl, curr in CRYPTO_GOLD_ASSETS:
+            tasks.append((sym, lbl, curr, False))
+            
+    if "الكل" in market_choice or "بورصة الدار البيضاء" in market_choice:
+        for sym, lbl, curr in CASABLANCA_STOCKS:
+            tasks.append((sym, lbl, curr, True))
+            
+    progress_bar = st.progress(0)
+    status_text = st.empty()
+    
+    for idx, (sym, lbl, curr, is_stock) in enumerate(tasks):
+        status_text.text(f"⏳ جاري تحليل {lbl if is_stock else sym} ({idx + 1}/{len(tasks)})...")
+        
+        if is_stock:
+            df, source = fetch_casablanca_stock(sym, is_casa_open)
+        else:
+            df, source = fetch_crypto_gold(sym)
+            
+        if df is not None and len(df) > 100:
+            res = run_ai_model(df, sym, lbl, curr, is_stock=is_stock)
+            if res is not None:
+                if res["نسبة الثقة (%)"] >= min_conf and res["دقة النموذج (%)"] >= min_acc:
+                    results.append(res)
+                    
+        progress_bar.progress((idx + 1) / len(tasks))
+        
+    status_text.empty()
+    progress_bar.empty()
+    
+    if results:
+        results_df = pd.DataFrame(results).sort_values(by="التقييم العام", ascending=False).reset_index(drop=True)
+        st.success(f"✅ تم العثور على **{len(results_df)}** فرصة مطابقة لشروط الفحص:")
