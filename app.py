@@ -13,8 +13,8 @@ DEPTH = 30        # عدد الشموع السابقة للمقارنة
 BACKSTEP = 30     # عدد الشموع اللاحقة لتأكيد القمة/القاع
 DEV_TICKS = 5     # أقل فرق سعري (Ticks) عن الإشارة السابقة
 MIN_BARS = 8      # أقل عدد شموع فاصل بين إشارتين متتاليتين
-ATR_LEN = 13
-CAPITAL = 100.0   # رأس المال لكل صفقة
+ATR_LEN = 14      # ATR بمتوسط بسيط (SMA) كما في الكود المرجعي
+RISK_USD = 100.0  # مخاطرة ثابتة لكل صفقة: الخسارة = -100$ والربح = 100$ × R:R
 ALLOW_SELL = True
 HISTORY_DAYS = 41
 
@@ -136,55 +136,57 @@ def fetch_tick(symbol):
 
 
 # ───────────────────── الاستراتيجية ─────────────────────
-def atr_wilder(df, n):
+def atr_sma(df, n):
     pc = df["close"].shift(1)
     tr = pd.concat([df["high"] - df["low"],
                     (df["high"] - pc).abs(),
                     (df["low"] - pc).abs()], axis=1).max(axis=1)
-    return tr.ewm(alpha=1 / n, adjust=False).mean()
+    return tr.rolling(n).mean().bfill()
 
 
 def find_signals(df, depth, back, min_bars, dev_ticks, tick):
-    """High[p] الأعلى خلال depth شمعة قبلها و back شمعة بعدها (والعكس للقاع).
+    """High[p] >= أعلى depth شمعة قبلها و> أعلى back شمعة بعدها (والعكس للقاع).
     التأكيد والدخول عند إغلاق الشمعة p+back، مع تناوب الإشارات."""
     h, l, c = df["high"].values, df["low"].values, df["close"].values
     n = len(df)
     if n < depth + back + 2:
         return []
-    past_max = df["high"].rolling(depth + 1).max().values
-    past_min = df["low"].rolling(depth + 1).min().values
-    fut_max = df["high"][::-1].rolling(back + 1).max()[::-1].values
-    fut_min = df["low"][::-1].rolling(back + 1).min()[::-1].values
+    past_max = df["high"].shift(1).rolling(depth).max().values
+    past_min = df["low"].shift(1).rolling(depth).min().values
+    fut_max = df["high"][::-1].shift(1).rolling(back).max()[::-1].values
+    fut_min = df["low"][::-1].shift(1).rolling(back).min()[::-1].values
 
-    sigs, last_side, last_p, last_price = [], None, None, None
+    sigs, last_side, last_price, last_i = [], None, None, None
     for p in range(depth, n - back):
-        is_h = h[p] == past_max[p] and h[p] == fut_max[p]
-        is_l = l[p] == past_min[p] and l[p] == fut_min[p]
-        if is_h == is_l:
+        is_h = h[p] >= past_max[p] and h[p] > fut_max[p]
+        is_l = l[p] <= past_min[p] and l[p] < fut_min[p]
+        if not (is_h or is_l):
             continue
         side = "SELL" if is_h else "BUY"
         price = h[p] if is_h else l[p]
+        i = p + back
+        if last_price is not None and abs(price - last_price) < dev_ticks * tick:
+            continue
+        if last_i is not None and i - last_i < min_bars:
+            continue
         if side == last_side:
             continue
-        if last_p is not None:
-            if p - last_p < min_bars:
-                continue
-            if abs(price - last_price) < dev_ticks * tick:
-                continue
-        last_side, last_p, last_price = side, p, price
-        i = p + back
+        last_side, last_price, last_i = side, price, i
         sigs.append({"side": side, "i": i, "time": df["time"].iloc[i], "entry": c[i]})
     return sigs
 
 
-def simulate(df, sigs, atr, sl_mult, rr, capital, allow_sell, name):
+def simulate(df, sigs, atr, sl_mult, rr, risk_usd, allow_sell, name):
+    """صفقة واحدة فقط لكل عملة في نفس الوقت، ومخاطرة ثابتة risk_usd لكل صفقة."""
     h, l, c = df["high"].values, df["low"].values, df["close"].values
     n = len(df)
-    out = []
+    out, busy = [], -1
     for s in sigs:
+        i, e = s["i"], s["entry"]
+        if i <= busy:
+            continue
         if s["side"] == "SELL" and not allow_sell:
             continue
-        i, e = s["i"], s["entry"]
         risk = atr.iloc[i] * sl_mult
         if not np.isfinite(risk) or risk <= 0:
             continue
@@ -195,15 +197,17 @@ def simulate(df, sigs, atr, sl_mult, rr, capital, allow_sell, name):
         for j in range(i + 1, n):
             hit_sl = l[j] <= sl if buy else h[j] >= sl
             hit_tp = h[j] >= tp if buy else l[j] <= tp
-            if hit_sl:  # عند التزامن نعتبرها خسارة (حذرًا)
-                status, exit_time, pnl = "SL", df["time"].iloc[j], -capital * risk / e
-                break
-            if hit_tp:
-                status, exit_time, pnl = "TP", df["time"].iloc[j], capital * risk * rr / e
+            if hit_sl or hit_tp:
+                win = hit_tp and not hit_sl  # عند التزامن نعتبرها خسارة
+                status = "TP" if win else "SL"
+                exit_time = df["time"].iloc[j]
+                pnl = risk_usd * rr if win else -risk_usd
+                busy = j
                 break
         if status == "OPEN":
+            busy = n
             move = (c[-1] - e) if buy else (e - c[-1])
-            pnl = capital * move / e
+            pnl = risk_usd * move / risk
         out.append({"name": name, "side": s["side"], "time": s["time"], "entry": e,
                     "sl": sl, "tp": tp, "status": status, "exit": exit_time,
                     "pnl": pnl, "fresh": i == n - 1})
@@ -228,9 +232,9 @@ def render(interval, mins):
             try:
                 df = fetch_klines(sym, interval, mins)
                 tick = fetch_tick(sym)
-                atr = atr_wilder(df, ATR_LEN)
+                atr = atr_sma(df, ATR_LEN)
                 sigs = find_signals(df, DEPTH, BACKSTEP, MIN_BARS, DEV_TICKS, tick)
-                trades += simulate(df, sigs, atr, ATR_SL, RR, CAPITAL, ALLOW_SELL, name)
+                trades += simulate(df, sigs, atr, ATR_SL, RR, RISK_USD, ALLOW_SELL, name)
                 t = df["time"].iloc[-1]
                 last_candle = t if last_candle is None or t > last_candle else last_candle
             except Exception as e:  # noqa: BLE001
