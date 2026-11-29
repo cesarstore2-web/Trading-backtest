@@ -16,6 +16,7 @@ MIN_BARS = 8      # أقل عدد شموع فاصل بين إشارتين متت
 ATR_LEN = 14      # ATR بمتوسط بسيط (SMA) كما في الكود المرجعي
 RISK_USD = 100.0  # مخاطرة ثابتة لكل صفقة: الخسارة = -100$ والربح = 100$ × R:R
 ALLOW_SELL = True
+ONE_TRADE_PER_COIN = False  # False = دخول كل الإشارات حتى لو كانت صفقة سابقة مفتوحة
 HISTORY_DAYS = 41
 
 TIMEFRAMES = {"15m": ("⏱ فريم 15 دقيقة", 15), "1h": ("⏱ فريم 1 ساعة", 60)}
@@ -177,13 +178,13 @@ def find_signals(df, depth, back, min_bars, dev_ticks, tick):
 
 
 def simulate(df, sigs, atr, sl_mult, rr, risk_usd, allow_sell, name):
-    """صفقة واحدة فقط لكل عملة في نفس الوقت، ومخاطرة ثابتة risk_usd لكل صفقة."""
+    """مخاطرة ثابتة risk_usd لكل صفقة. إن كان ONE_TRADE_PER_COIN=True تُتجاهل الإشارات أثناء صفقة مفتوحة."""
     h, l, c = df["high"].values, df["low"].values, df["close"].values
     n = len(df)
     out, busy = [], -1
     for s in sigs:
         i, e = s["i"], s["entry"]
-        if i <= busy:
+        if ONE_TRADE_PER_COIN and i <= busy:
             continue
         if s["side"] == "SELL" and not allow_sell:
             continue
