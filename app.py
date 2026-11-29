@@ -111,6 +111,8 @@ BE_TRIGGER = BE_R if BE_ON else 0.0
 BTC_ON = setting_bool("فلتر BTC: لا شراء إذا كان BTC تحت EMA (ولا بيع فوقه)", "btc_on", False)
 BTC_EMA = int(setting("طول EMA لفلتر BTC:", "btc_ema", 200, min_value=5, max_value=1000, step=5))
 MAX_OPEN = int(setting("سقف الصفقات المفتوحة معًا (0 = بلا سقف):", "max_open", 0, min_value=0, max_value=200, step=1))
+SIZE_NOTIONAL = setting_bool("المبلغ = رأس المال المستثمر في الصفقة (بدل المخاطرة عند الوقف)", "size_notional", True)
+TRADE_USD = float(setting("المبلغ لكل صفقة ($):", "trade_usd", 100.0, min_value=1.0, max_value=100000.0, step=10.0))
 
 
 # ───────────────────── البيانات ─────────────────────
@@ -632,14 +634,61 @@ def render_compare(raw, now, mins, cap_n):
                "الأرقام للصفقات المغلقة فقط، وتُقارَن بالحالة بدون فلاتر.")
 
 
+def scale_trades(trades, notional, amount):
+    """النتائج الأساسية محسوبة بمخاطرة RISK_USD لكل صفقة (وحدات R).
+    notional=False: المبلغ = المخاطرة (الخسارة عند الوقف = المبلغ).
+    notional=True : المبلغ = رأس المال المستثمر، فالخسارة عند الوقف = المبلغ × مسافة الوقف %."""
+    out = []
+    for t in trades:
+        r = t["pnl"] / RISK_USD
+        k = amount * abs(t["entry"] - t["sl"]) / t["entry"] if notional else amount
+        out.append({**t, "pnl": r * k})
+    return out
+
+
+def render_sizing(base_trades, now, mins):
+    st.markdown("## 📐 صافي الربح حسب المبلغ المستثمر في كل صفقة")
+    T = pd.DataFrame(base_trades)
+    c = T[T["status"] != "OPEN"] if not T.empty else T
+    c = c[c["exit"].dt.year == now.year] if not c.empty else c
+    if c.empty:
+        st.markdown('<div class="info">لا توجد صفقات مغلقة بعد.</div>', unsafe_allow_html=True)
+        return
+    r = c["pnl"] / RISK_USD                                    # نتيجة كل صفقة بوحدات R
+    pct = (c["entry"] - c["sl"]).abs() / c["entry"]            # مسافة الوقف %
+    fee = 0.002                                                # رسوم تقريبية: 0.1% دخول + 0.1% خروج
+    n_tr = len(c)
+    mc = max_concurrent(c, pd.Timedelta(minutes=mins))
+    avg_pct = float(pct.mean())
+
+    rows = ""
+    for a in [10, 20, 50, 100]:
+        net = float((r * pct).sum()) * a
+        fees = n_tr * a * fee
+        rows += (f'<div class="mrow"><span><b>${a} في كل صفقة</b><br>'
+                 f'<small>{n_tr} صفقة — رسوم تقريبية ${fees:,.0f} — الصافي بعد الرسوم {money(net - fees)} — '
+                 f'رأس المال اللازم لأقصى تزامن ({mc}): ${a * mc:,}</small></span>'
+                 f'<b class="{cls(net)}">{money(net)}</b></div>')
+    st.markdown(rows, unsafe_allow_html=True)
+    st.caption(f"الأرقام الكبيرة = قبل الرسوم. متوسط مسافة الوقف {avg_pct * 100:.2f}%. "
+               "للصفقات المغلقة بعد الفلاتر الحالية.")
+
+
 def render(interval, strategy, by_strategy, errors, last_candle, market):
     now = datetime.now(timezone.utc)
     mins = TIMEFRAMES[interval][1]
-    raw = by_strategy[strategy]
-    trades = apply_btc(raw) if BTC_ON else raw
-    if MAX_OPEN > 0:
-        trades = apply_cap(trades, MAX_OPEN, pd.Timedelta(minutes=mins))
+    step = pd.Timedelta(minutes=mins)
+
+    def filtered(tr):
+        tr = apply_btc(tr) if BTC_ON else tr
+        return apply_cap(tr, MAX_OPEN, step) if MAX_OPEN > 0 else tr
+
+    raw_base = by_strategy[strategy]
+    raw = scale_trades(raw_base, SIZE_NOTIONAL, TRADE_USD)
+    trades = filtered(raw)
     S = summarize(trades, now)
+    size_txt = (f"رأس مال ${TRADE_USD:,.0f} لكل صفقة" if SIZE_NOTIONAL
+                else f"مخاطرة ${TRADE_USD:,.0f} لكل صفقة")
     T, monthly = S["T"], S["monthly"]
     wins, losses, be = S["wins"], S["losses"], S["be"]
     total = S["realized"] + S["floating"]
@@ -650,7 +699,7 @@ def render(interval, strategy, by_strategy, errors, last_candle, market):
     st.markdown(
         f"""
 <div class="month-card {'neg' if total < 0 else ''}">
-  <div class="t">📅 {strategy} — أداء سنة {now.year} — فريم {interval}</div>
+  <div class="t">📅 {strategy} — أداء سنة {now.year} — فريم {interval}<br><small>{size_txt}</small></div>
   <div class="big {cls(total)}"><span class="num">{money(total)}</span></div>
   <div class="stats">✅ رابحة: {wins} &nbsp;|&nbsp; ❌ خاسرة: {losses}{be_txt} &nbsp;|&nbsp;
     🎯 النسبة: <span class="num">{rate:.1f}%</span></div>
@@ -686,13 +735,15 @@ def render(interval, strategy, by_strategy, errors, last_candle, market):
     else:
         for _, r in fresh.iterrows():
             buy = r["side"] == "BUY"
+            pos = TRADE_USD if SIZE_NOTIONAL else TRADE_USD * r["entry"] / abs(r["entry"] - r["sl"])
             st.markdown(
                 f"""
 <div class="rec {'' if buy else 'sell'}">
   {'🟢 شراء' if buy else '🔴 بيع'} <b>{r['name']}</b> — {interval}<br>
   الدخول: <span class="num">{r['entry']:.6g}</span><br>
   وقف الخسارة: <span class="num">{r['sl']:.6g}</span><br>
-  الهدف: <span class="num">{r['tp']:.6g}</span>
+  الهدف: <span class="num">{r['tp']:.6g}</span><br>
+  💵 المبلغ المقترح للشراء: <span class="num">${pos:,.2f}</span>
 </div>""",
                 unsafe_allow_html=True,
             )
@@ -708,6 +759,7 @@ def render(interval, strategy, by_strategy, errors, last_candle, market):
             o["pnl"] = o["pnl"].round(2)
             st.dataframe(o, use_container_width=True, hide_index=True)
 
+    render_sizing(filtered(raw_base), now, mins)
     render_compare(raw, now, mins, MAX_OPEN if MAX_OPEN > 0 else 5)
     render_analysis(T, now, RR)
     render_diagnosis(T, now, TIMEFRAMES[interval][1], RR, monthly, market)
