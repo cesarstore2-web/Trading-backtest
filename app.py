@@ -19,7 +19,6 @@ DEV_TICKS = 5     # أقل فرق سعري (Ticks) عن الإشارة السا�
 MIN_BARS = 8      # أقل عدد شموع فاصل بين إشارتين متتاليتين
 ATR_LEN = 14      # ATR بمتوسط بسيط (SMA) كما في الكود المرجعي
 RISK_USD = 100.0  # مخاطرة ثابتة لكل صفقة: الخسارة = -100$ والربح = 100$ × R:R
-TREND_EMA = 200  # طول EMA لفلتر الاتجاه
 ONE_TRADE_PER_COIN = False  # False = دخول كل الإشارات حتى لو كانت صفقة سابقة مفتوحة
 _NOW = datetime.now(timezone.utc)
 HISTORY_DAYS = (_NOW - datetime(_NOW.year, 1, 1, tzinfo=timezone.utc)).days + 16  # من 1 يناير + شموع إحماء
@@ -106,7 +105,8 @@ def setting_bool(label, key, default):
 
 
 ALLOW_SELL = setting_bool("تفعيل صفقات SELL (بيع على المكشوف)", "allow_sell", False)
-TREND_FILTER = setting_bool("فلتر الاتجاه: شراء فوق EMA 200 فقط (وبيع تحتها)", "trend_filter", True)
+TREND_FILTER = setting_bool("تفعيل فلتر الاتجاه (شراء فوق EMA فقط، وبيع تحتها)", "trend_filter", True)
+TREND_EMA = int(setting("طول EMA لفلتر الاتجاه:", "trend_ema", 200, min_value=5, max_value=1000, step=5))
 
 
 # ───────────────────── البيانات ─────────────────────
@@ -273,7 +273,7 @@ def simulate(df, sigs, atr, sl_mult, rr, risk_usd, allow_sell, name, trend=None)
 
 
 @st.cache_data(ttl=600, show_spinner=False)
-def compute(interval, mins, atr_sl, rr, allow_sell, trend_filter):
+def compute(interval, mins, atr_sl, rr, allow_sell, trend_filter, trend_ema):
     """يحسب كل العملات بالتوازي. النتيجة تُخزَّن 10 دقائق."""
     def work(item):
         name, sym = item
@@ -281,7 +281,7 @@ def compute(interval, mins, atr_sl, rr, allow_sell, trend_filter):
             df = load_symbol(sym, interval, mins)
             tick = get_tick(sym)
             atr = atr_sma(df, ATR_LEN)
-            trend = df["close"].ewm(span=TREND_EMA, adjust=False).mean() if trend_filter else None
+            trend = df["close"].ewm(span=trend_ema, adjust=False).mean() if trend_filter else None
             sigs = find_signals(df, DEPTH, BACKSTEP, MIN_BARS, DEV_TICKS, tick)
             tr = simulate(df, sigs, atr, atr_sl, rr, RISK_USD, allow_sell, name, trend)
             return name, tr, df["time"].iloc[-1], None
@@ -314,7 +314,7 @@ def cls(v):
 
 def render(interval, mins):
     with st.spinner("جاري جلب البيانات... (أول تشغيل قد يستغرق دقيقة، وبعدها يصبح سريعًا)"):
-        trades, errors, last_candle = compute(interval, mins, ATR_SL, RR, ALLOW_SELL, TREND_FILTER)
+        trades, errors, last_candle = compute(interval, mins, ATR_SL, RR, ALLOW_SELL, TREND_FILTER, TREND_EMA)
 
     T = pd.DataFrame(trades)
     now = datetime.now(timezone.utc)
