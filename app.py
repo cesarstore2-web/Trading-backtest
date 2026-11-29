@@ -111,6 +111,10 @@ BE_TRIGGER = BE_R if BE_ON else 0.0
 BTC_ON = setting_bool("فلتر BTC: لا شراء إذا كان BTC تحت EMA (ولا بيع فوقه)", "btc_on", False)
 BTC_EMA = int(setting("طول EMA لفلتر BTC:", "btc_ema", 200, min_value=5, max_value=1000, step=5))
 MAX_OPEN = int(setting("سقف الصفقات المفتوحة معًا (0 = بلا سقف):", "max_open", 0, min_value=0, max_value=200, step=1))
+RSI_ON = setting_bool("فلتر RSI: شراء فقط عندما يكون RSI ضمن النطاق", "rsi_on", False)
+RSI_LEN = int(setting("طول RSI:", "rsi_len", 14, min_value=2, max_value=100, step=1))
+RSI_MIN = float(setting("RSI أدنى للشراء (زخم):", "rsi_min", 50.0, min_value=0.0, max_value=100.0, step=1.0))
+RSI_MAX = float(setting("RSI أقصى للشراء (تجنّب التشبع الشرائي):", "rsi_max", 75.0, min_value=0.0, max_value=100.0, step=1.0))
 SIZE_NOTIONAL = setting_bool("المبلغ = رأس المال المستثمر في الصفقة (بدل المخاطرة عند الوقف)", "size_notional", True)
 TRADE_USD = float(setting("المبلغ لكل صفقة ($):", "trade_usd", 100.0, min_value=1.0, max_value=100000.0, step=10.0))
 
@@ -185,6 +189,13 @@ def ema(s, n):
     return s.ewm(span=n, adjust=False).mean()
 
 
+def rsi(s, n=14):
+    d = s.diff()
+    up = d.clip(lower=0).ewm(alpha=1 / n, adjust=False).mean()
+    dn = (-d.clip(upper=0)).ewm(alpha=1 / n, adjust=False).mean()
+    return 100 - 100 / (1 + up / dn.replace(0, np.nan))
+
+
 def atr_sma(df, n):
     pc = df["close"].shift(1)
     tr = pd.concat([df["high"] - df["low"],
@@ -248,7 +259,7 @@ def resolve(lo, hi, buy, e, sl, tp, trig, risk_usd, rr):
     return None
 
 
-def simulate(df, sigs, atr, sl_mult, rr, risk_usd, allow_sell, name, trend=None, be_r=0.0, gate=None):
+def simulate(df, sigs, atr, sl_mult, rr, risk_usd, allow_sell, name, trend=None, be_r=0.0, gate=None, rsi_arr=None):
     """مخاطرة ثابتة risk_usd لكل صفقة.
     be_r > 0: عند بلوغ السعر ربح be_r×R يُنقل الوقف إلى سعر الدخول (من الشمعة التالية)،
     فإن عاد السعر إليه تُغلق الصفقة بالتعادل (BE) بربح 0."""
@@ -297,7 +308,8 @@ def simulate(df, sigs, atr, sl_mult, rr, risk_usd, allow_sell, name, trend=None,
         out.append({"name": name, "side": s["side"], "time": s["time"], "entry": e,
                     "sl": sl, "tp": tp, "status": status, "exit": exit_time,
                     "pnl": pnl, "fresh": i == n - 1,
-                    "btc_ok": True if gate is None else bool(gate[i])})
+                    "btc_ok": True if gate is None else bool(gate[i]),
+                    "rsi": float("nan") if rsi_arr is None else float(rsi_arr[i])})
     return out
 
 
@@ -313,7 +325,7 @@ def month_stats(df):
 
 
 @st.cache_data(ttl=600, show_spinner=False)
-def compute(interval, mins, atr_sl, rr, allow_sell, trend_filter, trend_ema, be_r, btc_ema):
+def compute(interval, mins, atr_sl, rr, allow_sell, trend_filter, trend_ema, be_r, btc_ema, rsi_len):
     """يحسب كل الاستراتيجيات لكل العملات بالتوازي. النتيجة تُخزَّن 10 دقائق."""
     btc_times = btc_ok = None
     try:  # بوابة BTC: هل BTC فوق EMA عند كل شمعة؟ (تُسجَّل على كل صفقة ويُطبَّق الفلتر لاحقًا)
@@ -335,7 +347,7 @@ def compute(interval, mins, atr_sl, rr, allow_sell, trend_filter, trend_ema, be_
             trend = ema(df["close"], trend_ema) if trend_filter else None
             res = {}
             for sname, (fn, _) in STRATEGIES.items():
-                res[sname] = simulate(df, fn(df), atr, atr_sl, rr, RISK_USD, allow_sell, name, trend, be_r, gate)
+                res[sname] = simulate(df, fn(df), atr, atr_sl, rr, RISK_USD, allow_sell, name, trend, be_r, gate, rsi(df["close"], rsi_len).values)
             return name, res, df["time"].iloc[-1], None, month_stats(df)
         except Exception as e:  # noqa: BLE001
             return name, {}, None, str(e)[:120], {}
@@ -572,6 +584,18 @@ def apply_btc(trades):
     return [t for t in trades if (t["btc_ok"] if t["side"] == "BUY" else not t["btc_ok"])]
 
 
+def apply_rsi(trades, lo, hi):
+    """شراء فقط إذا lo ≤ RSI ≤ hi عند الدخول، وبيع إذا 100-hi ≤ RSI ≤ 100-lo."""
+    out = []
+    for t in trades:
+        r = t["rsi"]
+        if not np.isfinite(r):
+            continue
+        if (t["side"] == "BUY" and lo <= r <= hi) or (t["side"] == "SELL" and 100 - hi <= r <= 100 - lo):
+            out.append(t)
+    return out
+
+
 def apply_cap(trades, cap, step):
     """سقف على عدد الصفقات المفتوحة معًا (على كل العملات). الصفقات الزائدة تُتجاهل."""
     if cap <= 0:
@@ -609,8 +633,10 @@ def render_compare(raw, now, mins, cap_n):
     step = pd.Timedelta(minutes=mins)
     variants = [("بدون فلاتر", raw),
                 ("فلتر BTC", apply_btc(raw)),
+                (f"فلتر RSI ({RSI_MIN:.0f}–{RSI_MAX:.0f})", apply_rsi(raw, RSI_MIN, RSI_MAX)),
                 (f"سقف {cap_n} صفقات", apply_cap(raw, cap_n, step)),
-                (f"فلتر BTC + سقف {cap_n}", apply_cap(apply_btc(raw), cap_n, step))]
+                (f"الكل: BTC + RSI + سقف {cap_n}",
+                 apply_cap(apply_rsi(apply_btc(raw), RSI_MIN, RSI_MAX), cap_n, step))]
     base = halves(raw, now)
     rows = ""
     for i, (label, tr) in enumerate(variants):
@@ -681,6 +707,7 @@ def render(interval, strategy, by_strategy, errors, last_candle, market):
 
     def filtered(tr):
         tr = apply_btc(tr) if BTC_ON else tr
+        tr = apply_rsi(tr, RSI_MIN, RSI_MAX) if RSI_ON else tr
         return apply_cap(tr, MAX_OPEN, step) if MAX_OPEN > 0 else tr
 
     raw_base = by_strategy[strategy]
@@ -772,6 +799,6 @@ st.caption(STRATEGIES[strategy][1] + " — ممنوع الدخول يومي ال
 
 with st.spinner("جاري جلب البيانات... (أول تشغيل قد يستغرق دقيقة، وبعدها يصبح سريعًا)"):
     by_strategy, errors, last_candle, market = compute(
-        tf, TIMEFRAMES[tf][1], ATR_SL, RR, ALLOW_SELL, TREND_FILTER, TREND_EMA, BE_TRIGGER, BTC_EMA)
+        tf, TIMEFRAMES[tf][1], ATR_SL, RR, ALLOW_SELL, TREND_FILTER, TREND_EMA, BE_TRIGGER, BTC_EMA, RSI_LEN)
 
 render(tf, strategy, by_strategy, errors, last_candle, market)
