@@ -15,7 +15,6 @@ DEV_TICKS = 5     # أقل فرق سعري (Ticks) عن الإشارة السا�
 MIN_BARS = 8      # أقل عدد شموع فاصل بين إشارتين متتاليتين
 ATR_LEN = 14      # ATR بمتوسط بسيط (SMA) كما في الكود المرجعي
 RISK_USD = 100.0  # مخاطرة ثابتة لكل صفقة: الخسارة = -100$ والربح = 100$ × R:R
-ALLOW_SELL = True
 ONE_TRADE_PER_COIN = False  # False = دخول كل الإشارات حتى لو كانت صفقة سابقة مفتوحة
 HISTORY_DAYS = 41
 
@@ -83,6 +82,21 @@ def setting(label, key, default, **kw):
 
 ATR_SL = setting("ATR SL:", "atr_sl", 2.6, min_value=0.1, max_value=10.0, step=0.1, format="%.2f")
 RR = setting("R : R :", "rr", 2.9, min_value=0.1, max_value=10.0, step=0.1, format="%.2f")
+
+
+def setting_bool(label, key, default):
+    shadow = "_s_" + key
+    cur = st.session_state.get(shadow, default)
+    if not show:
+        return cur
+    if key not in st.session_state:
+        st.session_state[key] = cur
+    v = st.checkbox(label, key=key)
+    st.session_state[shadow] = v
+    return v
+
+
+ALLOW_SELL = setting_bool("تفعيل صفقات SELL (بيع على المكشوف)", "allow_sell", False)
 
 
 # ───────────────────── البيانات ─────────────────────
