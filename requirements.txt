@@ -1,4 +1,7 @@
 streamlit
-yfinance
+ccxt
+requests
 pandas
 numpy
+lightgbm
+scikit-learn
