@@ -212,7 +212,7 @@ def to_signals(df, buy, sell):
 
 
 # ───────────────────── الاستراتيجيات (كل واحدة مستقلة) ─────────────────────
-def strat_ema_cross(df, fast=9, slow=21):
+def strat_ema_cross(df, fast=4, slow=24):
     f, s = ema(df["close"], fast), ema(df["close"], slow)
     return to_signals(df, cross_up(f, s), cross_dn(f, s))
 
@@ -231,60 +231,13 @@ def strat_donchian(df, n=20):
     return to_signals(df, buy, sell)
 
 
-def strat_bollinger(df, n=20, mult=2.0):
-    c = df["close"]
-    m, sd = c.rolling(n).mean(), c.rolling(n).std()
-    up, lo = m + mult * sd, m - mult * sd
-    return to_signals(df, cross_up(c, lo), cross_dn(c, up))
-
-
-def strat_macd(df, fast=12, slow=26, sig=9):
-    macd = ema(df["close"], fast) - ema(df["close"], slow)
-    sg = ema(macd, sig)
-    return to_signals(df, cross_up(macd, sg) & (macd < 0), cross_dn(macd, sg) & (macd > 0))
-
-
-def strat_supertrend(df, n=10, mult=3.0):
-    atr = atr_sma(df, n).values
-    hl2 = ((df["high"] + df["low"]) / 2).values
-    c = df["close"].values
-    ub, lb = hl2 + mult * atr, hl2 - mult * atr
-    fub, flb, d = ub.copy(), lb.copy(), np.ones(len(c))
-    for i in range(1, len(c)):
-        fub[i] = ub[i] if (ub[i] < fub[i - 1] or c[i - 1] > fub[i - 1]) else fub[i - 1]
-        flb[i] = lb[i] if (lb[i] > flb[i - 1] or c[i - 1] < flb[i - 1]) else flb[i - 1]
-        if d[i - 1] == 1 and c[i] < flb[i]:
-            d[i] = -1
-        elif d[i - 1] == -1 and c[i] > fub[i]:
-            d[i] = 1
-        else:
-            d[i] = d[i - 1]
-    d = pd.Series(d)
-    return to_signals(df, (d == 1) & (d.shift(1) == -1), (d == -1) & (d.shift(1) == 1))
-
-
-def strat_ema_pullback(df, n=50, trend=200):
-    c, e_n, e_t = df["close"], ema(df["close"], n), ema(df["close"], trend)
-    up = (c > e_t) & (df["low"] <= e_n) & (c > e_n)
-    dn = (c < e_t) & (df["high"] >= e_n) & (c < e_n)
-    return to_signals(df, up & ~up.shift(1, fill_value=False), dn & ~dn.shift(1, fill_value=False))
-
-
 STRATEGIES = {
-    "EMA 9/21 Cross": (strat_ema_cross,
-                       "شراء عند تقاطع EMA 9 فوق EMA 21، وبيع عند تقاطعه تحتها."),
+    "EMA 4/24 Cross": (lambda df: strat_ema_cross(df, 4, 24),
+                       "شراء عند تقاطع EMA 4 فوق EMA 24، وبيع عند تقاطعه تحتها."),
     "RSI Reversal": (strat_rsi_reversal,
                      "شراء عند عودة RSI(14) للأعلى فوق 30 بعد تشبّع بيعي، وبيع عند عودته تحت 70."),
     "Donchian Breakout 20": (strat_donchian,
                              "شراء عند إغلاق فوق أعلى قمة لآخر 20 شمعة (اختراق)، وبيع عند الإغلاق تحت أدنى قاع."),
-    "Bollinger Reversion": (strat_bollinger,
-                            "شراء عند عودة الإغلاق فوق نطاق بولنجر السفلي (20، 2)، وبيع عند عودته تحت العلوي."),
-    "MACD Cross": (strat_macd,
-                   "شراء عند تقاطع MACD فوق خط الإشارة وهو تحت الصفر، وبيع عند تقاطعه تحت الإشارة وهو فوق الصفر."),
-    "Supertrend 10/3": (strat_supertrend,
-                        "شراء عند انقلاب Supertrend (10، 3) إلى صاعد، وبيع عند انقلابه إلى هابط."),
-    "EMA 50 Pullback": (strat_ema_pullback,
-                        "شراء عند ارتداد السعر من EMA 50 فوق EMA 200 (ارتداد في اتجاه صاعد)، والعكس للبيع."),
 }
 
 
