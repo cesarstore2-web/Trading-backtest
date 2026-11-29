@@ -1,5 +1,9 @@
 import calendar
+import os
+import tempfile
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
+from functools import lru_cache
 
 import numpy as np
 import pandas as pd
@@ -118,34 +122,60 @@ def _get(path, params):
     raise last
 
 
-@st.cache_data(ttl=900, show_spinner=False)
-def fetch_klines(symbol, interval, mins):
-    need = HISTORY_DAYS * 24 * 60 // mins
-    rows, end = [], None
-    while len(rows) < need:
-        params = {"symbol": symbol, "interval": interval, "limit": 1000}
-        if end:
-            params["endTime"] = end
-        data = _get("/api/v3/klines", params)
-        if not data:
-            break
-        rows = data + rows
-        end = data[0][0] - 1
-        if len(data) < 1000:
-            break
-    df = pd.DataFrame(rows, columns=[
-        "ot", "open", "high", "low", "close", "vol", "ct", "qv", "n", "tb", "tq", "ig"])
-    df = df.drop_duplicates("ot")
-    now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
-    df = df[df["ct"] < now_ms].copy()  # حذف الشمعة غير المغلقة
+CACHE_DIR = os.path.join(tempfile.gettempdir(), "pivot_cache")
+COLS = ["ot", "open", "high", "low", "close", "vol", "ct", "qv", "n", "tb", "tq", "ig"]
+
+
+def _rows_to_df(rows):
+    df = pd.DataFrame(rows, columns=COLS)[["ot", "open", "high", "low", "close", "ct"]]
     for c in ["open", "high", "low", "close"]:
         df[c] = df[c].astype(float)
+    return df
+
+
+def load_symbol(symbol, interval, mins):
+    """يحمّل الشموع من 1 يناير. يحفظها على القرص ويجلب فقط الجديد في المرات التالية."""
+    os.makedirs(CACHE_DIR, exist_ok=True)
+    path = os.path.join(CACHE_DIR, f"{symbol}_{interval}_{_NOW.year}.pkl")
+    start_ms = int(datetime(_NOW.year, 1, 1, tzinfo=timezone.utc).timestamp() * 1000) - 16 * 86400000
+    old = None
+    try:
+        old = pd.read_pickle(path)
+        if old.empty or old["ot"].iloc[0] > start_ms + 2 * mins * 60000:
+            old = None
+    except Exception:  # noqa: BLE001
+        old = None
+
+    nxt = int(old["ot"].iloc[-1]) + 1 if old is not None else start_ms
+    new = []
+    while True:
+        data = _get("/api/v3/klines", {"symbol": symbol, "interval": interval,
+                                       "startTime": nxt, "limit": 1000})
+        if not data:
+            break
+        new += data
+        nxt = data[-1][0] + 1
+        if len(data) < 1000:
+            break
+
+    df = old
+    if new:
+        nd = _rows_to_df(new)
+        now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+        nd = nd[nd["ct"] < now_ms]  # حذف الشمعة غير المغلقة
+        df = nd if old is None else pd.concat([old, nd])
+    df = df.drop_duplicates("ot").sort_values("ot").reset_index(drop=True)
+    try:
+        df.to_pickle(path)
+    except Exception:  # noqa: BLE001
+        pass
+    df = df.copy()
     df["time"] = pd.to_datetime(df["ot"], unit="ms", utc=True)
-    return df.reset_index(drop=True)[["time", "open", "high", "low", "close"]]
+    return df[["time", "open", "high", "low", "close"]]
 
 
-@st.cache_data(ttl=86400, show_spinner=False)
-def fetch_tick(symbol):
+@lru_cache(maxsize=None)
+def get_tick(symbol):
     try:
         info = _get("/api/v3/exchangeInfo", {"symbol": symbol})
         for f in info["symbols"][0]["filters"]:
@@ -200,6 +230,7 @@ def find_signals(df, depth, back, min_bars, dev_ticks, tick):
 def simulate(df, sigs, atr, sl_mult, rr, risk_usd, allow_sell, name, trend=None):
     """مخاطرة ثابتة risk_usd لكل صفقة. إن كان ONE_TRADE_PER_COIN=True تُتجاهل الإشارات أثناء صفقة مفتوحة."""
     h, l, c = df["high"].values, df["low"].values, df["close"].values
+    times = df["time"]
     n = len(df)
     out, busy = [], -1
     for s in sigs:
@@ -218,18 +249,20 @@ def simulate(df, sigs, atr, sl_mult, rr, risk_usd, allow_sell, name, trend=None)
         buy = s["side"] == "BUY"
         sl = e - risk if buy else e + risk
         tp = e + risk * rr if buy else e - risk * rr
+        lo, hi = l[i + 1:], h[i + 1:]
+        sl_hits = np.flatnonzero(lo <= sl) if buy else np.flatnonzero(hi >= sl)
+        tp_hits = np.flatnonzero(hi >= tp) if buy else np.flatnonzero(lo <= tp)
+        js = int(sl_hits[0]) if sl_hits.size else None
+        jt = int(tp_hits[0]) if tp_hits.size else None
         status, exit_time, pnl = "OPEN", None, None
-        for j in range(i + 1, n):
-            hit_sl = l[j] <= sl if buy else h[j] >= sl
-            hit_tp = h[j] >= tp if buy else l[j] <= tp
-            if hit_sl or hit_tp:
-                win = hit_tp and not hit_sl  # عند التزامن نعتبرها خسارة
-                status = "TP" if win else "SL"
-                exit_time = df["time"].iloc[j]
-                pnl = risk_usd * rr if win else -risk_usd
-                busy = j
-                break
-        if status == "OPEN":
+        if js is not None or jt is not None:
+            win = jt is not None and (js is None or jt < js)  # عند التزامن نعتبرها خسارة
+            j = i + 1 + (jt if win else js)
+            status = "TP" if win else "SL"
+            exit_time = times.iloc[j]
+            pnl = risk_usd * rr if win else -risk_usd
+            busy = j
+        else:
             busy = n
             move = (c[-1] - e) if buy else (e - c[-1])
             pnl = risk_usd * move / risk
@@ -237,6 +270,35 @@ def simulate(df, sigs, atr, sl_mult, rr, risk_usd, allow_sell, name, trend=None)
                     "sl": sl, "tp": tp, "status": status, "exit": exit_time,
                     "pnl": pnl, "fresh": i == n - 1})
     return out
+
+
+@st.cache_data(ttl=600, show_spinner=False)
+def compute(interval, mins, atr_sl, rr, allow_sell, trend_filter):
+    """يحسب كل العملات بالتوازي. النتيجة تُخزَّن 10 دقائق."""
+    def work(item):
+        name, sym = item
+        try:
+            df = load_symbol(sym, interval, mins)
+            tick = get_tick(sym)
+            atr = atr_sma(df, ATR_LEN)
+            trend = df["close"].ewm(span=TREND_EMA, adjust=False).mean() if trend_filter else None
+            sigs = find_signals(df, DEPTH, BACKSTEP, MIN_BARS, DEV_TICKS, tick)
+            tr = simulate(df, sigs, atr, atr_sl, rr, RISK_USD, allow_sell, name, trend)
+            return name, tr, df["time"].iloc[-1], None
+        except Exception as e:  # noqa: BLE001
+            return name, [], None, str(e)[:120]
+
+    with ThreadPoolExecutor(max_workers=6) as ex:
+        results = list(ex.map(work, PAIRS.items()))
+
+    trades, errors, last_candle = [], [], None
+    for name, tr, t, err in results:
+        trades += tr
+        if err:
+            errors.append((name, err))
+        elif last_candle is None or t > last_candle:
+            last_candle = t
+    return trades, errors, last_candle
 
 
 # ───────────────────── العرض ─────────────────────
@@ -251,20 +313,8 @@ def cls(v):
 
 
 def render(interval, mins):
-    trades, errors, last_candle = [], [], None
-    with st.spinner("جاري جلب البيانات..."):
-        for name, sym in PAIRS.items():
-            try:
-                df = fetch_klines(sym, interval, mins)
-                tick = fetch_tick(sym)
-                atr = atr_sma(df, ATR_LEN)
-                trend = df["close"].ewm(span=TREND_EMA, adjust=False).mean() if TREND_FILTER else None
-                sigs = find_signals(df, DEPTH, BACKSTEP, MIN_BARS, DEV_TICKS, tick)
-                trades += simulate(df, sigs, atr, ATR_SL, RR, RISK_USD, ALLOW_SELL, name, trend)
-                t = df["time"].iloc[-1]
-                last_candle = t if last_candle is None or t > last_candle else last_candle
-            except Exception as e:  # noqa: BLE001
-                errors.append((name, str(e)[:120]))
+    with st.spinner("جاري جلب البيانات... (أول تشغيل قد يستغرق دقيقة، وبعدها يصبح سريعًا)"):
+        trades, errors, last_candle = compute(interval, mins, ATR_SL, RR, ALLOW_SELL, TREND_FILTER)
 
     T = pd.DataFrame(trades)
     now = datetime.now(timezone.utc)
@@ -358,7 +408,6 @@ def render(interval, mins):
             st.dataframe(o, use_container_width=True, hide_index=True)
 
 
-tabs = st.tabs([v[0] for v in TIMEFRAMES.values()])
-for tab, (interval, (_, mins)) in zip(tabs, TIMEFRAMES.items()):
-    with tab:
-        render(interval, mins)
+choice = st.radio("الفريم", list(TIMEFRAMES), format_func=lambda k: TIMEFRAMES[k][0],
+                  horizontal=True, label_visibility="collapsed")
+render(choice, TIMEFRAMES[choice][1])
