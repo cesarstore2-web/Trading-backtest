@@ -17,7 +17,8 @@ ATR_LEN = 14      # ATR بمتوسط بسيط (SMA) كما في الكود ال�
 RISK_USD = 100.0  # مخاطرة ثابتة لكل صفقة: الخسارة = -100$ والربح = 100$ × R:R
 TREND_EMA = 200  # طول EMA لفلتر الاتجاه
 ONE_TRADE_PER_COIN = False  # False = دخول كل الإشارات حتى لو كانت صفقة سابقة مفتوحة
-HISTORY_DAYS = 41
+_NOW = datetime.now(timezone.utc)
+HISTORY_DAYS = (_NOW - datetime(_NOW.year, 1, 1, tzinfo=timezone.utc)).days + 16  # من 1 يناير + شموع إحماء
 
 TIMEFRAMES = {"15m": ("⏱ فريم 15 دقيقة", 15), "1h": ("⏱ فريم 1 ساعة", 60)}
 
@@ -55,6 +56,9 @@ html, body, [data-testid="stAppViewContainer"] { direction: rtl; }
 .wk .a { color:#9aa7a0; font-size:.85rem; }
 .wk .b { color:#667; font-size:.7rem; }
 .wk .c { font-weight:800; font-size:.95rem; margin-top:4px; }
+.mrow { display:flex; justify-content:space-between; background:#1a1d21; border-radius:8px;
+  padding:8px 14px; margin:4px 0; color:#e6e6e6; }
+.mrow b { direction:ltr; unicode-bidi:embed; }
 .rec { background:#1a2540; border-radius:10px; padding:14px; margin:10px 0;
   color:#cfe0ff; line-height:1.9; }
 .rec.sell { background:#3a1a1a; color:#ffd0d0; }
@@ -114,7 +118,7 @@ def _get(path, params):
     raise last
 
 
-@st.cache_data(ttl=300, show_spinner=False)
+@st.cache_data(ttl=900, show_spinner=False)
 def fetch_klines(symbol, interval, mins):
     need = HISTORY_DAYS * 24 * 60 // mins
     rows, end = [], None
@@ -267,6 +271,7 @@ def render(interval, mins):
     dim = calendar.monthrange(now.year, now.month)[1]
 
     realized, floating, wins, losses = 0.0, 0.0, 0, 0
+    monthly = {m: 0.0 for m in range(1, now.month + 1)}
     weeks = [0.0] * 5
     if not T.empty:
         closed = T[T["status"] != "OPEN"]
@@ -277,6 +282,11 @@ def render(interval, mins):
         for _, r in closed.iterrows():
             weeks[min((r["exit"].day - 1) // 7, 4)] += r["pnl"]
         floating = float(T[T["status"] == "OPEN"]["pnl"].sum())
+        yr = T[T["status"] != "OPEN"]
+        yr = yr[yr["exit"].dt.year == now.year]
+        for m, v in yr.groupby(yr["exit"].dt.month)["pnl"].sum().items():
+            monthly[int(m)] = float(v)
+        monthly[now.month] += floating  # العائمة تُحسب في الشهر الحالي
 
     total = realized + floating
     cnt = wins + losses
@@ -307,6 +317,13 @@ def render(interval, mins):
                   f'<div class="b">{a}-{b}</div>'
                   f'<div class="c {cls(v)}"><span class="num">{money(v)}</span></div></div>')
     st.markdown(f'<div class="weeks">{boxes}</div>', unsafe_allow_html=True)
+
+    st.markdown("#### 📆 الربح الصافي لكل شهر")
+    rows = "".join(
+        f'<div class="mrow"><span>{AR_MONTHS[m - 1]}</span>'
+        f'<b class="{cls(v)}">{money(v)}</b></div>'
+        for m, v in monthly.items())
+    st.markdown(rows, unsafe_allow_html=True)
 
     st.markdown("## 🚨 التوصيات الحالية")
     if last_candle is not None:
