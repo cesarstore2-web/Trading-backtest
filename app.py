@@ -15,6 +15,7 @@ DEV_TICKS = 5     # أقل فرق سعري (Ticks) عن الإشارة السا�
 MIN_BARS = 8      # أقل عدد شموع فاصل بين إشارتين متتاليتين
 ATR_LEN = 14      # ATR بمتوسط بسيط (SMA) كما في الكود المرجعي
 RISK_USD = 100.0  # مخاطرة ثابتة لكل صفقة: الخسارة = -100$ والربح = 100$ × R:R
+TREND_EMA = 200  # طول EMA لفلتر الاتجاه
 ONE_TRADE_PER_COIN = False  # False = دخول كل الإشارات حتى لو كانت صفقة سابقة مفتوحة
 HISTORY_DAYS = 41
 
@@ -97,6 +98,7 @@ def setting_bool(label, key, default):
 
 
 ALLOW_SELL = setting_bool("تفعيل صفقات SELL (بيع على المكشوف)", "allow_sell", False)
+TREND_FILTER = setting_bool("فلتر الاتجاه: شراء فوق EMA 200 فقط (وبيع تحتها)", "trend_filter", True)
 
 
 # ───────────────────── البيانات ─────────────────────
@@ -191,7 +193,7 @@ def find_signals(df, depth, back, min_bars, dev_ticks, tick):
     return sigs
 
 
-def simulate(df, sigs, atr, sl_mult, rr, risk_usd, allow_sell, name):
+def simulate(df, sigs, atr, sl_mult, rr, risk_usd, allow_sell, name, trend=None):
     """مخاطرة ثابتة risk_usd لكل صفقة. إن كان ONE_TRADE_PER_COIN=True تُتجاهل الإشارات أثناء صفقة مفتوحة."""
     h, l, c = df["high"].values, df["low"].values, df["close"].values
     n = len(df)
@@ -202,6 +204,10 @@ def simulate(df, sigs, atr, sl_mult, rr, risk_usd, allow_sell, name):
             continue
         if s["side"] == "SELL" and not allow_sell:
             continue
+        if trend is not None:  # فلتر الاتجاه: لا دخول عكس EMA
+            tv = trend.iloc[i]
+            if (s["side"] == "BUY" and e <= tv) or (s["side"] == "SELL" and e >= tv):
+                continue
         risk = atr.iloc[i] * sl_mult
         if not np.isfinite(risk) or risk <= 0:
             continue
@@ -248,8 +254,9 @@ def render(interval, mins):
                 df = fetch_klines(sym, interval, mins)
                 tick = fetch_tick(sym)
                 atr = atr_sma(df, ATR_LEN)
+                trend = df["close"].ewm(span=TREND_EMA, adjust=False).mean() if TREND_FILTER else None
                 sigs = find_signals(df, DEPTH, BACKSTEP, MIN_BARS, DEV_TICKS, tick)
-                trades += simulate(df, sigs, atr, ATR_SL, RR, RISK_USD, ALLOW_SELL, name)
+                trades += simulate(df, sigs, atr, ATR_SL, RR, RISK_USD, ALLOW_SELL, name, trend)
                 t = df["time"].iloc[-1]
                 last_candle = t if last_candle is None or t > last_candle else last_candle
             except Exception as e:  # noqa: BLE001
