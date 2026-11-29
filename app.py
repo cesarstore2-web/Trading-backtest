@@ -1,300 +1,141 @@
-import calendar
-from datetime import datetime, timezone
-
-import numpy as np
-import pandas as pd
-import requests
 import streamlit as st
+import pandas as pd
+import numpy as np
+import yfinance as yf
 
-st.set_page_config(page_title="Pivot Signals", page_icon="🚨", layout="centered")
+st.set_page_config(page_title="Tricks HeLaL — Backtest", layout="centered")
 
-# ───────────────────────── الإعدادات الثابتة ─────────────────────────
-PAIRS = {
-    "Bitcoin": "BTCUSDT", "Ethereum": "ETHUSDT", "Solana": "SOLUSDT",
-    "Avalanche": "AVAXUSDT", "NEAR": "NEARUSDT", "Sui": "SUIUSDT",
-    "Aptos": "APTUSDT", "Injective": "INJUSDT", "Sei": "SEIUSDT",
-    "Celestia": "TIAUSDT", "Render": "RENDERUSDT", "Arbitrum": "ARBUSDT",
-    "Polkadot": "DOTUSDT", "Chainlink": "LINKUSDT", "Cardano": "ADAUSDT",
-    "Hedera": "HBARUSDT",
-}
-INTERVAL = "1h"
-BASES = ["https://data-api.binance.vision", "https://api.binance.com"]
-AR_MONTHS = ["يناير", "فبراير", "مارس", "أبريل", "مايو", "يونيو",
-             "يوليو", "أغسطس", "سبتمبر", "أكتوبر", "نوفمبر", "ديسمبر"]
+st.markdown("""<style>
+.stApp { background-color: #0d0d12; color: #fff; direction: rtl; font-family: Tahoma; }
+div[role='radiogroup'] { display: flex; justify-content: space-around; background: #1c1c24; padding: 6px; border-radius: 12px; }
+div[role='radiogroup'] label { color: #fff !important; }
+.card { border-radius: 14px; padding: 15px; text-align: center; background: #16161e; margin-bottom: 12px; border: 1.5px solid #2b6cb0; }
+.c-purp { border-color: #805ad5; } .c-grn { border-color: #38a169; } .c-red { border-color: #e53e3e; }
+.sig-b { background: #1a1a24; border-right: 4px solid #03ff85; padding: 12px; border-radius: 10px; margin-bottom: 10px; }
+.sig-s { background: #1a1a24; border-right: 4px solid #fc0808; padding: 12px; border-radius: 10px; margin-bottom: 10px; }
+</style>""", unsafe_allow_html=True)
 
-# ───────────────────────── التنسيق ─────────────────────────
-st.markdown(
-    """
-<style>
-html, body, [data-testid="stAppViewContainer"] { direction: rtl; }
-[data-testid="stAppViewContainer"] { background:#111; }
-.num { direction:ltr; unicode-bidi:embed; display:inline-block; }
-.month-card { border:2px solid #1db954; background:#12261a; border-radius:16px;
-  padding:22px 12px; text-align:center; margin-bottom:14px; }
-.month-card.neg { border-color:#d33; background:#2a1414; }
-.month-card .t { color:#9aa7a0; font-size:1.05rem; }
-.month-card .big { font-size:3rem; font-weight:800; margin:6px 0; }
-.pos { color:#1ed760; } .neg-t { color:#ff4b4b; } .zero { color:#e6e6e6; }
-.month-card .stats { color:#e6e6e6; font-size:1.05rem; margin-top:6px; }
-.month-card .sub { color:#9aa7a0; margin-top:8px; }
-.weeks { display:flex; gap:6px; direction:rtl; margin-bottom:10px; }
-.wk { flex:1; border-radius:10px; padding:8px 2px; text-align:center;
-  border:1px solid #444; background:#202326; }
-.wk.g { border-color:#1db954; background:#12261a; }
-.wk.r { border-color:#a33; background:#3a1a1a; }
-.wk .a { color:#9aa7a0; font-size:.85rem; }
-.wk .b { color:#667; font-size:.7rem; }
-.wk .c { font-weight:800; font-size:.95rem; margin-top:4px; }
-.rec { background:#1a2540; border-radius:10px; padding:14px; margin:10px 0;
-  color:#cfe0ff; line-height:1.9; }
-.rec.sell { background:#3a1a1a; color:#ffd0d0; }
-.info { background:#1c2a44; color:#7fb0ff; border-radius:10px; padding:16px; margin:10px 0; }
-.warn { background:#3b3217; color:#ffd24a; border-radius:10px; padding:16px; margin:10px 0; }
-</style>
-""",
-    unsafe_allow_html=True,
-)
+SYMBOLS = ["XLM", "ZEC", "XRP", "HBAR", "ADA", "LTC", "BTC", "ETH", "PAXG"]
+PERIODS = {"24 ساعة": ("5m", "5d", 24), "أسبوع": ("15m", "1mo", 168), "شهر": ("1h", "3mo", 720)}
 
-# ───────────────────────── الإعدادات القابلة للتعديل ─────────────────────────
-show = st.checkbox("⚙️ إظهار الإعدادات", value=False)
+sel_p = st.radio("المدة:", list(PERIODS.keys()), horizontal=True, label_visibility="collapsed")
+tf, yf_p, hrs = PERIODS[sel_p]
 
+c1, c2, c3 = st.columns(3)
+atr_m = c1.number_input("ATR SL:", 0.1, 10.0, 1.5, 0.1)
+rr_val = c2.number_input("R : R :", 0.5, 15.0, 2.0, 0.1)
+sel_coin = c3.selectbox("العملة:", ["الكل"] + SYMBOLS)
 
-def setting(label, key, default, kind="num", **kw):
-    """يحتفظ بالقيمة حتى عند إخفاء الإعدادات."""
-    shadow = "_s_" + key
-    cur = st.session_state.get(shadow, default)
-    if not show:
-        return cur
-    if key not in st.session_state:
-        st.session_state[key] = cur
-    v = (st.checkbox(label, key=key) if kind == "bool"
-         else st.number_input(label, key=key, **kw))
-    st.session_state[shadow] = v
-    return v
-
-
-ATR_SL = setting("ATR SL:", "atr_sl", 2.6, min_value=0.1, max_value=10.0, step=0.1, format="%.2f")
-RR = setting("R : R :", "rr", 2.9, min_value=0.1, max_value=10.0, step=0.1, format="%.2f")
-PIVOT = setting("طول البيفوت (شمعة قبل/بعد):", "pivot", 30, min_value=2, max_value=100, step=1)
-MIN_BARS = setting("أقل مسافة (Min Bars):", "min_bars", 8, min_value=0, max_value=200, step=1)
-DEV_TICKS = setting("الانحراف (Deviation بالـ ticks):", "dev", 5, min_value=0, max_value=1000, step=1)
-ATR_LEN = setting("طول ATR:", "atr_len", 13, min_value=2, max_value=100, step=1)
-CAPITAL = setting("رأس المال لكل صفقة ($):", "cap", 100.0, min_value=1.0, max_value=100000.0, step=10.0)
-ALLOW_SELL = setting("تفعيل صفقات البيع (SELL)", "sell", True, kind="bool")
-
-
-# ───────────────────────── البيانات ─────────────────────────
-def _get(path, params):
-    last = None
-    for base in BASES:
-        try:
-            r = requests.get(base + path, params=params, timeout=15)
-            r.raise_for_status()
-            return r.json()
-        except Exception as e:  # noqa: BLE001
-            last = e
-    raise last
-
-
-@st.cache_data(ttl=300, show_spinner=False)
-def fetch_klines(symbol):
-    data = _get("/api/v3/klines", {"symbol": symbol, "interval": INTERVAL, "limit": 1000})
-    df = pd.DataFrame(data, columns=[
-        "ot", "open", "high", "low", "close", "vol", "ct", "qv", "n", "tb", "tq", "ig"])
-    now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
-    df = df[df["ct"] < now_ms].copy()  # حذف الشمعة غير المغلقة
-    for c in ["open", "high", "low", "close"]:
-        df[c] = df[c].astype(float)
-    df["time"] = pd.to_datetime(df["ot"], unit="ms", utc=True)
-    return df.reset_index(drop=True)[["time", "open", "high", "low", "close"]]
-
-
-@st.cache_data(ttl=86400, show_spinner=False)
-def fetch_tick(symbol):
+@st.cache_data(ttl=180)
+def load_yf(syms, interval, period):
+    out = {}
+    tickers = [f"{c}-USD" for c in syms]
     try:
-        info = _get("/api/v3/exchangeInfo", {"symbol": symbol})
-        for f in info["symbols"][0]["filters"]:
-            if f["filterType"] == "PRICE_FILTER":
-                return float(f["tickSize"])
-    except Exception:  # noqa: BLE001
+        raw = yf.download(tickers, period=period, interval=interval, group_by='ticker', progress=False, auto_adjust=False)
+        for c in syms:
+            t = f"{c}-USD"
+            if t in raw and not raw[t].empty:
+                df = raw[t].dropna(subset=['Open', 'High', 'Low', 'Close']).reset_index()
+                t_col = 'Datetime' if 'Datetime' in df.columns else 'Date'
+                df['dt'] = pd.to_datetime(df[t_col], utc=True)
+                out[c] = df
+    except Exception:
         pass
-    return 0.0
-
-
-# ───────────────────────── الاستراتيجية ─────────────────────────
-def atr_wilder(df, n):
-    pc = df["close"].shift(1)
-    tr = pd.concat([df["high"] - df["low"],
-                    (df["high"] - pc).abs(),
-                    (df["low"] - pc).abs()], axis=1).max(axis=1)
-    return tr.ewm(alpha=1 / n, adjust=False).mean()
-
-
-def find_signals(df, L, min_bars, dev_ticks, tick):
-    """قمة/قاع بيفوت على L شمعة قبل وبعد، تأكيد عند إغلاق الشمعة p+L، مع التناوب."""
-    h, l, c = df["high"].values, df["low"].values, df["close"].values
-    n = len(df)
-    if n < 2 * L + 2:
-        return []
-    w = 2 * L + 1
-    hmax = df["high"].rolling(w, center=True).max().values
-    lmin = df["low"].rolling(w, center=True).min().values
-
-    sigs, last_side, last_p, last_price = [], None, None, None
-    for p in range(L, n - L):
-        is_h, is_l = h[p] == hmax[p], l[p] == lmin[p]
-        if is_h == is_l:  # لا شيء، أو الاثنان معًا (نتجاهله)
-            continue
-        side = "SELL" if is_h else "BUY"
-        price = h[p] if is_h else l[p]
-        if side == last_side:  # التناوب إلزامي
-            continue
-        if last_p is not None:
-            if p - last_p < min_bars:
-                continue
-            if abs(price - last_price) < dev_ticks * tick:
-                continue
-        last_side, last_p, last_price = side, p, price
-        i = p + L
-        sigs.append({"side": side, "p": p, "i": i, "time": df["time"].iloc[i], "entry": c[i]})
-    return sigs
-
-
-def simulate(df, sigs, atr, sl_mult, rr, capital, allow_sell, name):
-    h, l, c = df["high"].values, df["low"].values, df["close"].values
-    n = len(df)
-    out = []
-    for s in sigs:
-        if s["side"] == "SELL" and not allow_sell:
-            continue
-        i, e = s["i"], s["entry"]
-        risk = atr.iloc[i] * sl_mult
-        if not np.isfinite(risk) or risk <= 0:
-            continue
-        buy = s["side"] == "BUY"
-        sl = e - risk if buy else e + risk
-        tp = e + risk * rr if buy else e - risk * rr
-        status, exit_time, pnl = "OPEN", None, None
-        for j in range(i + 1, n):
-            hit_sl = l[j] <= sl if buy else h[j] >= sl
-            hit_tp = h[j] >= tp if buy else l[j] <= tp
-            if hit_sl:  # عند التزامن نعتبرها خسارة (حذر)
-                status, exit_time, pnl = "SL", df["time"].iloc[j], -capital * risk / e
-                break
-            if hit_tp:
-                status, exit_time, pnl = "TP", df["time"].iloc[j], capital * risk * rr / e
-                break
-        if status == "OPEN":
-            move = (c[-1] - e) if buy else (e - c[-1])
-            pnl = capital * move / e
-        out.append({"name": name, "side": s["side"], "time": s["time"], "entry": e,
-                    "sl": sl, "tp": tp, "status": status, "exit": exit_time,
-                    "pnl": pnl, "fresh": i == n - 1})
     return out
 
+def analyze(data, atr_mult, rr, hours, risk_usd=100.0):
+    sigs, trades = [], []
+    depth, backstep, dev, min_bars = 30, 30, 5, 8
+    cutoff = pd.Timestamp.now(tz='UTC') - pd.Timedelta(hours=hours)
 
-# ───────────────────────── التشغيل ─────────────────────────
-trades, errors, last_candle = [], [], None
-with st.spinner("جاري جلب البيانات..."):
-    for name, sym in PAIRS.items():
-        try:
-            df = fetch_klines(sym)
-            tick = fetch_tick(sym)
-            atr = atr_wilder(df, ATR_LEN)
-            sigs = find_signals(df, PIVOT, MIN_BARS, DEV_TICKS, tick)
-            trades += simulate(df, sigs, atr, ATR_SL, RR, CAPITAL, ALLOW_SELL, name)
-            t = df["time"].iloc[-1]
-            last_candle = t if last_candle is None or t > last_candle else last_candle
-        except Exception as e:  # noqa: BLE001
-            errors.append((name, str(e)[:120]))
+    for coin, df in data.items():
+        if len(df) < depth + backstep + 15:
+            continue
+        pc = df['Close'].shift(1)
+        tr = pd.concat([df['High'] - df['Low'], (df['High'] - pc).abs(), (df['Low'] - pc).abs()], axis=1).max(axis=1)
+        atrs = tr.rolling(14).mean().bfill().values
+        H, L, C, T = df['High'].values, df['Low'].values, df['Close'].values, df['dt']
+        tick = 0.01 if C[-1] >= 100 else (0.0001 if C[-1] >= 1 else 0.00001)
+        last_p, last_d, last_b, conf = None, 0, None, []
 
-T = pd.DataFrame(trades)
-now = datetime.now(timezone.utc)
-days_in_month = calendar.monthrange(now.year, now.month)[1]
+        for i in range(depth + backstep, len(df)):
+            p = i - backstep
+            is_ph = H[p] >= np.max(H[p - depth:p]) and H[p] > np.max(H[p + 1:p + backstep + 1])
+            is_pl = L[p] <= np.min(L[p - depth:p]) and L[p] < np.min(L[p + 1:p + backstep + 1])
+            if is_ph or is_pl:
+                sell = is_ph and (not is_pl or H[p] >= L[p])
+                px = H[p] if sell else L[p]
+                if (last_p is None or abs(px - last_p) >= dev * tick) and (last_b is None or i - last_b >= min_bars):
+                    if (sell and last_d != 1) or (not sell and last_d != -1):
+                        last_d, last_p, last_b = (1 if sell else -1), px, i
+                        conf.append((i, "SELL" if sell else "BUY"))
 
-realized, floating, wins, losses = 0.0, 0.0, 0, 0
-weeks = [0.0] * 5
-if not T.empty:
-    closed = T[(T["status"] != "OPEN")]
-    closed = closed[(closed["exit"].dt.year == now.year) & (closed["exit"].dt.month == now.month)]
-    realized = float(closed["pnl"].sum())
-    wins = int((closed["status"] == "TP").sum())
-    losses = int((closed["status"] == "SL").sum())
-    for _, r in closed.iterrows():
-        weeks[min((r["exit"].day - 1) // 7, 4)] += r["pnl"]
-    floating = float(T[T["status"] == "OPEN"]["pnl"].sum())
+        busy = -1
+        for idx, side in conf:
+            if idx <= busy:
+                continue
+            ep, sd = C[idx], atrs[idx] * atr_mult
+            if sd <= 0:
+                continue
+            sl, tp = (ep - sd, ep + sd * rr) if side == "BUY" else (ep + sd, ep - sd * rr)
 
-total = realized + floating
-cnt = wins + losses
-rate = (wins / cnt * 100) if cnt else 0.0
+            for j in range(idx + 1, len(df)):
+                hit_sl = L[j] <= sl if side == "BUY" else H[j] >= sl
+                hit_tp = H[j] >= tp if side == "BUY" else L[j] <= tp
+                if hit_sl or hit_tp:
+                    if T.iloc[j] >= cutoff:
+                        # Risque fixe de 100$ par trade (gain = 100$ * R:R, perte = -100$)
+                        pnl = -risk_usd if hit_sl else (risk_usd * rr)
+                        trades.append({"coin": coin, "win": not hit_sl, "pnl": pnl})
+                    busy = j
+                    break
 
+        if conf:
+            idx, side = conf[-1]
+            ep, sd = C[idx], atrs[idx] * atr_mult
+            sl, tp = (ep - sd, ep + sd * rr) if side == "BUY" else (ep + sd, ep - sd * rr)
+            dec = 2 if C[-1] > 10 else 4
+            sigs.append({
+                "coin": coin, "buy": side == "BUY", "p": round(C[-1], dec),
+                "e": round(ep, dec), "tp": round(tp, dec), "sl": round(sl, dec),
+                "ago": len(df) - 1 - idx
+            })
 
-def money(v):
-    if abs(v) < 0.005:
-        return "$0.00"
-    return f"{'+' if v > 0 else '-'}${abs(v):,.2f}"
+    return pd.DataFrame(sigs), pd.DataFrame(trades)
 
+with st.spinner("جاري التحليل..."):
+    raw_data = load_yf(SYMBOLS, tf, yf_p)
+    df_s, df_t = analyze(raw_data, atr_m, rr_val, hrs)
 
-def cls(v):
-    return "pos" if v > 0.005 else "neg-t" if v < -0.005 else "zero"
+if sel_coin != "الكل":
+    df_s = df_s[df_s["coin"] == sel_coin] if not df_s.empty else df_s
+    df_t = df_t[df_t["coin"] == sel_coin] if not df_t.empty else df_t
 
+tot = len(df_t)
+wins = int(df_t["win"].sum()) if tot else 0
+loss = tot - wins
+rate = round(wins / tot * 100, 1) if tot else 0.0
+prof = round(df_t[df_t["pnl"] > 0]["pnl"].sum(), 2) if tot else 0.0
+los_usd = round(abs(df_t[df_t["pnl"] < 0]["pnl"].sum()), 2) if tot else 0.0
+net = round(prof - los_usd, 2)
 
-st.markdown(
-    f"""
-<div class="month-card {'neg' if total < 0 else ''}">
-  <div class="t">📅 أداء شهر {AR_MONTHS[now.month - 1]} {now.year} — فريم {INTERVAL}</div>
-  <div class="big {cls(total)}"><span class="num">{money(total)}</span></div>
-  <div class="stats">✅ رابحة: {wins} &nbsp;|&nbsp; ❌ خاسرة: {losses} &nbsp;|&nbsp;
-    🎯 النسبة: <span class="num">{rate:.1f}%</span></div>
-  <div class="sub">محققة: <span class="num">{money(realized)}</span> &nbsp;|&nbsp;
-    عائمة: <span class="num">{money(floating)}</span></div>
-</div>
-""",
-    unsafe_allow_html=True,
-)
+st.markdown(f"### 📊 نتائج {sel_p} ({tf})")
+a1, a2 = st.columns(2)
+a1.markdown(f"<div class='card'><div>🤝 الصفقات</div><h2>{tot}</h2></div>", unsafe_allow_html=True)
+a2.markdown(f"<div class='card c-purp'><div>🎯 النجاح</div><h2>{rate}%</h2></div>", unsafe_allow_html=True)
 
-ranges = [(1, 7), (8, 14), (15, 21), (22, 28), (29, days_in_month)]
-boxes = ""
-for k, (a, b) in enumerate(ranges):
-    if a > days_in_month:
-        break
-    v = weeks[k]
-    c = "g" if v > 0.005 else "r" if v < -0.005 else ""
-    boxes += (f'<div class="wk {c}"><div class="a">أسبوع {k + 1}</div>'
-              f'<div class="b">{a}-{b}</div>'
-              f'<div class="c {cls(v)}"><span class="num">{money(v)}</span></div></div>')
-st.markdown(f'<div class="weeks">{boxes}</div>', unsafe_allow_html=True)
+a3, a4 = st.columns(2)
+a3.markdown(f"<div class='card c-grn'><div>📈 رابحة</div><h2>{wins}</h2></div>", unsafe_allow_html=True)
+a4.markdown(f"<div class='card c-red'><div>📉 خاسرة</div><h2>{loss}</h2></div>", unsafe_allow_html=True)
 
-# ───────────────────────── التوصيات الحالية ─────────────────────────
-st.markdown("## 🚨 التوصيات الحالية")
-if last_candle is not None:
-    st.caption(f"آخر شمعة مغلقة: {last_candle.strftime('%Y-%m-%d %H:%M')} UTC")
+a5, a6 = st.columns(2)
+a5.markdown(f"<div class='card c-grn'><div>💲 الأرباح</div><h2>+${prof:,.2f}</h2></div>", unsafe_allow_html=True)
+a6.markdown(f"<div class='card c-red'><div>💲 الخسائر</div><h2>-${los_usd:,.2f}</h2></div>", unsafe_allow_html=True)
 
-fresh = T[T["fresh"]] if not T.empty else T
-if fresh is None or fresh.empty:
-    st.markdown('<div class="info">لا توجد توصيات حالياً.</div>', unsafe_allow_html=True)
-else:
-    for _, r in fresh.iterrows():
-        buy = r["side"] == "BUY"
-        st.markdown(
-            f"""
-<div class="rec {'' if buy else 'sell'}">
-  {'🟢 شراء' if buy else '🔴 بيع'} <b>{r['name']}</b><br>
-  الدخول: <span class="num">{r['entry']:.6g}</span><br>
-  وقف الخسارة: <span class="num">{r['sl']:.6g}</span><br>
-  الهدف: <span class="num">{r['tp']:.6g}</span>
-</div>""",
-            unsafe_allow_html=True,
-        )
+st.markdown(f"<div class='card c-purp'><div>✨ صافي الربح</div><h2 style='color:{'#48bb78' if net>=0 else '#f56565'}'>${net:,.2f}</h2></div>", unsafe_allow_html=True)
 
-for name, reason in errors:
-    st.markdown(f'<div class="warn">تعذّر جلب بيانات: {name}</div>', unsafe_allow_html=True)
-    st.caption(reason)
-
-# ───────────────────────── الصفقات المفتوحة ─────────────────────────
-if not T.empty and (T["status"] == "OPEN").any():
-    with st.expander("📂 الصفقات المفتوحة"):
-        o = T[T["status"] == "OPEN"][["name", "side", "time", "entry", "sl", "tp", "pnl"]].copy()
-        o["time"] = o["time"].dt.strftime("%m-%d %H:%M")
-        o["pnl"] = o["pnl"].round(2)
-        st.dataframe(o, use_container_width=True, hide_index=True)
+st.markdown("### 🤖 أحدث الإشارات")
+for _, r in (df_s.sort_values("ago") if not df_s.empty else df_s).iterrows():
+    cls = "sig-b" if r["buy"] else "sig-s"
+    tag = "شراء" if r["buy"] else "بيع"
+    st.markdown(f"<div class='{cls}'><b>🪙 {r['coin']} (${r['p']}) — {tag} (منذ {r['ago']} شمعة)</b><br>🔵 دخول: ${r['e']} | 🟢 هدف: ${r['tp']} | 🔴 وقف: ${r['sl']}</div>", unsafe_allow_html=True)
