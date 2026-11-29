@@ -294,6 +294,17 @@ def simulate(df, sigs, atr, sl_mult, rr, risk_usd, allow_sell, name, trend=None,
     return out
 
 
+def month_stats(df):
+    """لكل شهر من السنة: تغير السعر % ومؤشر الاتجاهية ER (0 = عرضي تمامًا، 1 = اتجاه نظيف)."""
+    d = df[df["time"].dt.year == _NOW.year]
+    out = {}
+    for m, g in d.groupby(d["time"].dt.month):
+        c, o = g["close"].values, g["open"].values
+        path = float(np.abs(np.diff(c)).sum())
+        out[int(m)] = (float((c[-1] / o[0] - 1) * 100), abs(c[-1] - c[0]) / path if path > 0 else 0.0)
+    return out
+
+
 @st.cache_data(ttl=600, show_spinner=False)
 def compute(interval, mins, atr_sl, rr, allow_sell, trend_filter, trend_ema, be_r):
     """يحسب كل الاستراتيجيات لكل العملات بالتوازي. النتيجة تُخزَّن 10 دقائق."""
@@ -306,23 +317,24 @@ def compute(interval, mins, atr_sl, rr, allow_sell, trend_filter, trend_ema, be_
             res = {}
             for sname, (fn, _) in STRATEGIES.items():
                 res[sname] = simulate(df, fn(df), atr, atr_sl, rr, RISK_USD, allow_sell, name, trend, be_r)
-            return name, res, df["time"].iloc[-1], None
+            return name, res, df["time"].iloc[-1], None, month_stats(df)
         except Exception as e:  # noqa: BLE001
-            return name, {}, None, str(e)[:120]
+            return name, {}, None, str(e)[:120], {}
 
     with ThreadPoolExecutor(max_workers=6) as ex:
         results = list(ex.map(work, PAIRS.items()))
 
     by_strategy = {k: [] for k in STRATEGIES}
-    errors, last_candle = [], None
-    for name, res, t, err in results:
+    errors, last_candle, market = [], None, {}
+    for name, res, t, err, mm in results:
+        market[name] = mm
         for k, v in res.items():
             by_strategy[k] += v
         if err:
             errors.append((name, err))
         elif last_candle is None or t > last_candle:
             last_candle = t
-    return by_strategy, errors, last_candle
+    return by_strategy, errors, last_candle, market
 
 
 # ───────────────────── العرض ─────────────────────
@@ -436,7 +448,104 @@ def render_analysis(T, now, rr):
             st.markdown(html, unsafe_allow_html=True)
 
 
-def render(interval, strategy, by_strategy, errors, last_candle):
+def max_concurrent(g, step):
+    ev = [(t + step, 1) for t in g["time"]] + [(x, -1) for x in g["exit"]]
+    ev.sort(key=lambda z: (z[0], z[1]))  # الإغلاق قبل الفتح عند التساوي
+    cur = best = 0
+    for _, d in ev:
+        cur += d
+        best = max(best, cur)
+    return best
+
+
+def render_diagnosis(T, now, mins, rr, monthly, market):
+    st.markdown("## 🔍 تشخيص الأشهر الخاسرة")
+    cl = T[T["status"] != "OPEN"] if not T.empty else T
+    if cl.empty:
+        st.markdown('<div class="info">لا توجد صفقات مغلقة للتشخيص.</div>', unsafe_allow_html=True)
+        return
+    cl = cl[cl["exit"].dt.year == now.year].copy()
+    cl["m"] = cl["exit"].dt.month
+    step, be_wr = pd.Timedelta(minutes=mins), 100 / (1 + rr)
+    ref = market.get("Bitcoin") or (next((v for v in market.values() if v), {}))
+    ers = {m: ref[m][1] for m in monthly if m in ref}
+    lo = np.percentile(list(ers.values()), 33) if ers else None
+    hi = np.percentile(list(ers.values()), 67) if ers else None
+
+    def regime(m):
+        if m not in ers:
+            return "—"
+        return "↔ عرضي" if ers[m] <= lo else "📈 اتجاهي" if ers[m] >= hi else "• متوسط"
+
+    # نظرة عامة: كل الأشهر جنبًا إلى جنب
+    rows = ""
+    for m, v in monthly.items():
+        btc = f'{ref[m][0]:+.1f}%' if m in ref else "—"
+        rows += (f'<div class="mrow"><span>{AR_MONTHS[m - 1]}<br><small>BTC {btc} — {regime(m)}</small></span>'
+                 f'<b class="{cls(v)}">{money(v)}</b></div>')
+    st.markdown("**مقارنة كل الأشهر مع حالة السوق:**")
+    st.markdown(rows, unsafe_allow_html=True)
+
+    win_er = [ers[m] for m, v in monthly.items() if v > 0 and m in ers]
+    lose_er = [ers[m] for m, v in monthly.items() if v < 0 and m in ers]
+    if win_er and lose_er:
+        a, b = float(np.mean(win_er)), float(np.mean(lose_er))
+        msg = ("الأشهر الخاسرة أكثر عرضية من الرابحة، وهذا يدعم فرضية الاختراقات الكاذبة."
+               if b < a * 0.85 else "لا يظهر ارتباط واضح بين خسارة الشهر وكونه عرضيًا.")
+        st.caption(f"متوسط مؤشر الاتجاهية: الرابحة {a:.3f} مقابل الخاسرة {b:.3f}. {msg} "
+                   "العيّنة صغيرة (بضعة أشهر)، فاعتبرها مؤشرًا لا دليلًا.")
+
+    for m, v in monthly.items():
+        if v >= 0:
+            continue
+        g = cl[cl["m"] == m]
+        with st.expander(f"{AR_MONTHS[m - 1]} — {money(v)}"):
+            if g.empty:
+                st.markdown('<div class="info">الخسارة عائمة (صفقات ما زالت مفتوحة)، لا صفقات مغلقة بعد.</div>',
+                            unsafe_allow_html=True)
+                continue
+            n = len(g)
+            w, l = int((g["status"] == "TP").sum()), int((g["status"] == "SL").sum())
+            be = int((g["status"] == "BE").sum())
+            wr = w / (w + l) * 100 if (w + l) else 0.0
+            mc = max_concurrent(g, step)
+            day = g.groupby(g["exit"].dt.date)["pnl"].sum()
+            wd, wd_val = day.idxmin(), float(day.min())
+            tot_loss = -float(g[g["pnl"] < 0]["pnl"].sum())
+            share = (-wd_val / tot_loss) if tot_loss > 0 and wd_val < 0 else 0.0
+            coins = g.groupby("name")["pnl"].sum().sort_values()
+            worst = "، ".join(f"{k} ({money(x)})" for k, x in coins.head(3).items() if x < 0) or "—"
+
+            info = [("الصفقات المغلقة", f"{n} (رابحة {w} / خاسرة {l} / تعادل {be})"),
+                    ("نسبة النجاح", f"{wr:.1f}% (نقطة التعادل {be_wr:.1f}%)"),
+                    ("أقصى صفقات مفتوحة معًا", str(mc)),
+                    ("أسوأ يوم", f"{wd} ({money(wd_val)})"),
+                    ("أكثر العملات خسارة", worst)]
+            if m in ref:
+                info.append(("BTC خلال الشهر", f"{ref[m][0]:+.1f}% — {regime(m)}"))
+            st.markdown("".join(f'<div class="mrow"><span>{a}</span><b>{b}</b></div>' for a, b in info),
+                        unsafe_allow_html=True)
+
+            causes = []
+            if n >= 10 and wr < be_wr:
+                causes.append(f"نسبة النجاح {wr:.1f}% أقل من نقطة التعادل {be_wr:.1f}%.")
+            if m in ers and ers[m] <= lo:
+                causes.append("السوق كان عرضيًا (مؤشر الاتجاهية منخفض)، وهذا يناسب الاختراقات الكاذبة.")
+            if m in ref and ref[m][0] <= -5:
+                causes.append(f"BTC هبط {abs(ref[m][0]):.1f}% خلال الشهر.")
+            if mc >= 5:
+                causes.append(f"تداخلت {mc} صفقات معًا، فالعملات تتحرك معًا وتتضاعف الخسارة.")
+            if share >= 0.3:
+                causes.append(f"{share * 100:.0f}% من إجمالي الخسائر وقعت في يوم واحد ({wd}).")
+            if n and be / n >= 0.25:
+                causes.append(f"{be} صفقة أُغلقت بالتعادل (Breakeven) فقلّلت الأرباح.")
+            if not causes:
+                causes.append("لا يظهر مؤشر واضح؛ الأرجح تذبذب عادي أو سلسلة خسائر متتالية.")
+            st.markdown("**مؤشرات السبب (من بياناتك):**")
+            st.markdown("".join(f"- {c}\n" for c in causes))
+
+
+def render(interval, strategy, by_strategy, errors, last_candle, market):
     now = datetime.now(timezone.utc)
     S = summarize(by_strategy[strategy], now)
     T, monthly = S["T"], S["monthly"]
@@ -508,6 +617,7 @@ def render(interval, strategy, by_strategy, errors, last_candle):
             st.dataframe(o, use_container_width=True, hide_index=True)
 
     render_analysis(T, now, RR)
+    render_diagnosis(T, now, TIMEFRAMES[interval][1], RR, monthly, market)
 
 
 tf = st.radio("الفريم", list(TIMEFRAMES), index=list(TIMEFRAMES).index("1h"),
@@ -516,7 +626,7 @@ strategy = "Donchian Breakout 20"
 st.caption(STRATEGIES[strategy][1] + " — ممنوع الدخول يومي الاثنين والسبت (UTC).")
 
 with st.spinner("جاري جلب البيانات... (أول تشغيل قد يستغرق دقيقة، وبعدها يصبح سريعًا)"):
-    by_strategy, errors, last_candle = compute(
+    by_strategy, errors, last_candle, market = compute(
         tf, TIMEFRAMES[tf][1], ATR_SL, RR, ALLOW_SELL, TREND_FILTER, TREND_EMA, BE_TRIGGER)
 
-render(tf, strategy, by_strategy, errors, last_candle)
+render(tf, strategy, by_strategy, errors, last_candle, market)
