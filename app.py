@@ -6,12 +6,14 @@ import requests
 import calendar
 from datetime import datetime, timezone
 
-st.set_page_config(page_title="ماسح ضغط الشراء والدعوم", layout="centered")
+st.set_page_config(page_title="ماسح نماذج الشموع", layout="centered")
 st.markdown("<style>.main .block-container { direction: rtl; text-align: right; }</style>", unsafe_allow_html=True)
 
 TRADE_AMOUNT = 100.0
 FEE_RATE = 0.001
 HISTORY_MONTHS = 12
+
+PAT_NAMES = {1: "المطرقة", 2: "خط الاختراق", 3: "الجنود الثلاثة البيض"}
 
 try:
     TELEGRAM_BOT_TOKEN = st.secrets.get("TELEGRAM_BOT_TOKEN", "")
@@ -41,15 +43,15 @@ def format_price(p):
 
 
 def send_alert(sig, tf):
-    alert_key = f"{sig['coin']}_{sig['time']}_{sig['status']}"
+    alert_key = f"{sig['coin']}_{sig['time']}_{sig['status']}_{sig['pattern']}"
     if alert_key in st.session_state.sent_alerts:
         return
     lines = [
         f"🚨 *توصية شراء ({tf})*",
         "",
         f"🪙 *العملة:* `{sig['coin']}`",
+        f"🕯️ *النموذج:* {sig['pattern']}",
         f"📌 *الحالة:* {sig['status']}",
-        f"💪 *ضغط الشراء:* {sig['buy_ratio']}%",
         f"🔵 *الدخول:* `{format_price(sig['entry'])}`",
         f"🟢 *الهدف (TP):* `{format_price(sig['tp'])}`",
         f"🔴 *وقف الخسارة (SL):* `{format_price(sig['sl'])}`",
@@ -74,18 +76,32 @@ ARABIC_MONTHS = {
     9: "سبتمبر", 10: "أكتوبر", 11: "نوفمبر", 12: "ديسمبر"
 }
 
-st.markdown("<h2 style='text-align:center; margin-bottom:14px;'>📈 ماسح ضغط الشراء والدعوم — العملات الحلال</h2>", unsafe_allow_html=True)
+st.markdown("<h2 style='text-align:center; margin-bottom:14px;'>🕯️ ماسح نماذج الشموع — العملات الحلال</h2>", unsafe_allow_html=True)
 
 monthly_card_placeholder = st.empty()
 weeks_grid_placeholder = st.empty()
 
 with st.expander("⚙️ الإعدادات", expanded=False):
     timeframe = st.selectbox("الإطار الزمني:", ["5m", "15m", "30m", "1h", "4h"], index=3)
-    c1, c2 = st.columns(2)
-    with c1:
-        min_buy_ratio = st.number_input("نسبة سيطرة الشراء (%):", 51, 95, 80, 1)
-    with c2:
-        zone_lookback = st.number_input("نطاق البحث عن الدعوم:", 15, 200, 100, 5)
+
+    st.markdown("**🕯️ نماذج الدخول (صاعدة)**")
+    p1, p2, p3 = st.columns(3)
+    with p1:
+        use_hammer = st.checkbox("المطرقة", value=True)
+    with p2:
+        use_pierce = st.checkbox("خط الاختراق", value=True)
+    with p3:
+        use_soldiers = st.checkbox("الجنود الثلاثة", value=True)
+
+    t1, t2 = st.columns(2)
+    with t1:
+        trend_n = st.number_input("طول الاتجاه السابق (شموع)", 2, 30, 5, 1)
+    with t2:
+        wick_x = st.number_input("الظل السفلي للمطرقة (× الجسم)", 1.0, 5.0, 2.0, 0.5)
+
+    exit_bear = st.checkbox("الخروج عند نموذج هابط (مشنوق / غطاء سحابي / غربان)", value=True)
+
+    st.markdown("**🛡️ إدارة الصفقة**")
     r1, r2, r3 = st.columns(3)
     with r1:
         atr_len = st.number_input("ATR Length", 2, 100, 15, 1)
@@ -94,8 +110,6 @@ with st.expander("⚙️ الإعدادات", expanded=False):
     with r3:
         rr_ratio = st.number_input("Risk-to-Reward (1:X)", 0.1, 10.0, 2.4, 0.1)
 
-    st.markdown("**🛡️ الفلتر**")
-    vol_mult = st.number_input("معامل الحجم (× المتوسط)", 0.5, 3.0, 1.0, 0.1)
     b1, b2 = st.columns(2)
     with b1:
         use_be = st.checkbox("Breakeven (نقل SL للدخول)", value=True)
@@ -165,166 +179,117 @@ def get_style_colors(val, neutral_bg="rgba(148, 163, 184, 0.10)", neutral_brd="#
     return "#e2e8f0", neutral_bg, neutral_brd
 
 
-def check_signal(df, pos, cfg):
-    """يفحص شمعة واحدة (موضعها pos) ويعيد بيانات الإشارة أو None"""
-    lookback = cfg['lookback']
-    if pos < lookback or pos >= len(df):
-        return None
-    row = df.iloc[pos]
-    if pd.isna(row['ATR']) or pd.isna(row['Vol_MA']):
-        return None
-
-    o, h, l, c, v = float(row['Open']), float(row['High']), float(row['Low']), float(row['Close']), float(row['Volume'])
-    c_range = h - l
-    buy_ratio = ((c - l) / c_range * 100.0) if (c_range > 0 and v > 0) else 50.0
-
-    if not (c > o and buy_ratio >= cfg['buy_req'] and v >= float(row['Vol_MA']) * cfg['vol_mult']):
-        return None
-
-    sup = float(np.min(df.iloc[pos - lookback: pos]['Low'].values))
-    if not (l <= sup * 1.005 and c >= sup):
-        return None
-
-    sl_dist = float(row['ATR']) * cfg['atr_mult']
-    if sl_dist <= 0:
-        return None
-
-    return dict(buy_ratio=round(buy_ratio, 1), entry=c, sl_dist=sl_dist, time=str(row['Open_time']))
+def min_bars_for(cfg):
+    return max(cfg['atr_len'], cfg['trend_n'] + 4) + 10
 
 
-def analyze_coin(df, name, cfg, month_start):
-    min_bars = max(cfg['lookback'], cfg['atr_len']) + 5
-    empty_wk = {1: 0.0, 2: 0.0, 3: 0.0, 4: 0.0, 5: 0.0}
-    if len(df) < min_bars:
-        return 0, 0, 0, 0.0, 0.0, empty_wk, None
-
+def add_patterns(df, cfg):
+    """يحسب نماذج الشموع: PAT (نموذج الدخول 0-3) و BEAR (نموذج هابط للخروج) و ATR"""
     df = df.copy()
-    df['ATR'] = calc_atr(df, cfg['atr_len'])
-    df['Vol_MA'] = df['Volume'].rolling(window=10).mean()
-    rr = cfg['rr']
-
-    # ----- التوصية الحالية -----
-    live_sig = None
-    for idx, status in [(-2, "مؤكدة (مغلقة)"), (-1, "قيد التشكّل")]:
-        pos = len(df) + idx
-        sg = check_signal(df, pos, cfg)
-        if sg:
-            live_sig = dict(
-                coin=name, status=status, is_closed=(idx == -2),
-                buy_ratio=sg['buy_ratio'], entry=sg['entry'],
-                sl=sg['entry'] - sg['sl_dist'],
-                tp=sg['entry'] + sg['sl_dist'] * rr,
-                time=sg['time']
-            )
-            break
-
-    # ----- الباكتست -----
-    wins, losses, be_count = 0, 0, 0
-    realized_profit, floating_profit = 0.0, 0.0
-    wk_profits = dict(empty_wk)
-    fees = TRADE_AMOUNT * FEE_RATE * 2
-
-    month_indices = df.index[df['Open_time'] >= month_start].tolist()
-    if len(month_indices) == 0:
-        return 0, 0, 0, 0.0, 0.0, wk_profits, live_sig
-
-    start_i = max(min_bars, int(month_indices[0]))
-    total_len = len(df)
-    last_close_price = float(df.iloc[-1]['Close'])
-
-    i = start_i
-    while i < total_len - 1:
-        sg = check_signal(df, i, cfg)
-        if sg:
-            entry = sg['entry']
-            sl_dist = sg['sl_dist']
-            sl = entry - sl_dist
-            tp = entry + sl_dist * rr
-            be_active = False
-            closed = False
-
-            for j in range(i + 1, total_len - 1):
-                fut = df.iloc[j]
-                wk_idx = min(5, ((int(fut['Open_time'].day) - 1) // 7) + 1)
-
-                # الأولوية للوقف (تقدير متحفظ داخل نفس الشمعة)
-                if float(fut['Low']) <= sl:
-                    if be_active:
-                        pnl = -fees
-                        be_count += 1
-                    else:
-                        pnl = -(TRADE_AMOUNT * (sl_dist / entry) + fees)
-                        losses += 1
-                    realized_profit += pnl
-                    wk_profits[wk_idx] += pnl
-                    closed = True
-                    i = j
-                    break
-
-                if float(fut['High']) >= tp:
-                    pnl = TRADE_AMOUNT * ((tp - entry) / entry) - fees
-                    wins += 1
-                    realized_profit += pnl
-                    wk_profits[wk_idx] += pnl
-                    closed = True
-                    i = j
-                    break
-
-                if cfg['use_be'] and (not be_active) and float(fut['High']) >= entry + sl_dist * cfg['be_trigger']:
-                    be_active = True
-                    sl = entry
-
-            if not closed:
-                floating_profit += TRADE_AMOUNT * ((last_close_price - entry) / entry) - fees
-                break
-        i += 1
-
-    return wins, losses, be_count, realized_profit, floating_profit, wk_profits, live_sig
-
-
-def history_backtest(df, cfg):
-    """باكتست سريع (متجهي) على كل البيانات. يعيد {(سنة، شهر): [صافي، رابحة، خاسرة، تعادل]}
-    الصفقة تُنسب للشهر الذي أُغلقت فيه."""
-    n = len(df)
-    min_bars = max(cfg['lookback'], cfg['atr_len']) + 5
-    if n < min_bars + 10:
-        return {}
-
-    atr = calc_atr(df, cfg['atr_len']).values
-    vol_ma = df['Volume'].rolling(window=10).mean().values
-    sup = df['Low'].shift(1).rolling(cfg['lookback']).min().values
-
-    O = df['Open'].values.astype(float)
-    H = df['High'].values.astype(float)
-    L = df['Low'].values.astype(float)
-    C = df['Close'].values.astype(float)
-    V = df['Volume'].values.astype(float)
+    O = df['Open'].astype(float)
+    H = df['High'].astype(float)
+    L = df['Low'].astype(float)
+    C = df['Close'].astype(float)
 
     rng = H - L
-    with np.errstate(divide='ignore', invalid='ignore'):
-        br = np.where((rng > 0) & (V > 0), (C - L) / rng * 100.0, 50.0)
-        valid = ~(np.isnan(atr) | np.isnan(vol_ma) | np.isnan(sup))
-        sig = (valid & (C > O) & (br >= cfg['buy_req']) & (V >= vol_ma * cfg['vol_mult'])
-               & (L <= sup * 1.005) & (C >= sup) & (atr > 0))
-    sig[:min_bars] = False
+    body = (C - O).abs()
+    top = pd.concat([O, C], axis=1).max(axis=1)
+    bottom = pd.concat([O, C], axis=1).min(axis=1)
+    lower = bottom - L
+    upper = H - top
 
+    n = cfg['trend_n']
+    down = C.shift(1) < C.shift(1 + n)
+    up = C.shift(1) > C.shift(1 + n)
+
+    # المطرقة / الرجل المشنوق (نفس الشكل، الاختلاف في الاتجاه السابق)
+    hammer_shape = (
+        (rng > 0)
+        & (lower >= cfg['wick_x'] * body)
+        & (lower >= 0.5 * rng)
+        & (upper <= np.maximum(0.5 * body, 0.1 * rng))
+    )
+
+    O1, C1 = O.shift(1), C.shift(1)
+    rng1, body1 = rng.shift(1), body.shift(1)
+    mid1 = (O1 + C1) / 2.0
+
+    # خط الاختراق / الغطاء السحابي الداكن
+    piercing = (C1 < O1) & (body1 >= 0.4 * rng1) & (C > O) & (O <= C1) & (C > mid1) & (C < O1) & down
+    cloud = (C1 > O1) & (body1 >= 0.4 * rng1) & (C < O) & (O >= C1) & (C < mid1) & (C > O1) & up
+
+    # الجنود الثلاثة البيض / الغربان السوداء الثلاثة
+    O2, C2 = O.shift(2), C.shift(2)
+    strong = (rng > 0) & (body >= 0.6 * rng)
+    all_strong = strong & strong.shift(1, fill_value=False) & strong.shift(2, fill_value=False)
+
+    soldiers = (
+        all_strong
+        & (C > O) & (C1 > O1) & (C2 > O2)
+        & (C > C1) & (C1 > C2)
+        & (O > O1) & (O < C1) & (O1 > O2) & (O1 < C2)
+        & (C.shift(3) < C.shift(3 + n))
+    )
+    crows = (
+        all_strong
+        & (C < O) & (C1 < O1) & (C2 < O2)
+        & (C < C1) & (C1 < C2)
+        & (O < O1) & (O > C1) & (O1 < O2) & (O1 > C2)
+        & (C.shift(3) > C.shift(3 + n))
+    )
+
+    h_on = (hammer_shape & down & cfg['use_hammer']).values
+    p_on = (piercing & cfg['use_pierce']).values
+    s_on = (soldiers & cfg['use_soldiers']).values
+
+    code = np.zeros(len(df), dtype=int)
+    code = np.where(h_on, 1, code)
+    code = np.where(p_on, 2, code)
+    code = np.where(s_on, 3, code)
+
+    hanging = hammer_shape & up
+    df['PAT'] = code
+    df['BEAR'] = (hanging | cloud | crows).values
+    df['ATR'] = calc_atr(df, cfg['atr_len'])
+    return df
+
+
+def run_backtest(df, cfg):
+    """df جاهز (بعد add_patterns). يعيد (قائمة الصفقات المغلقة، الصفقة المفتوحة)
+    كل صفقة: (سنة، شهر، يوم، ربح، نوع) حيث النوع 0 رابحة، 1 خاسرة، 2 تعادل"""
+    n = len(df)
+    min_bars = min_bars_for(cfg)
+    if n < min_bars + 5:
+        return [], None
+
+    PAT = df['PAT'].values.copy()
+    PAT[:min_bars] = 0
+    ATR = df['ATR'].values
+    BEAR = df['BEAR'].values
+
+    Hl = df['High'].astype(float).values.tolist()
+    Ll = df['Low'].astype(float).values.tolist()
+    Cl = df['Close'].astype(float).values.tolist()
     yrs = df['Open_time'].dt.year.values.tolist()
     mos = df['Open_time'].dt.month.values.tolist()
-    Hl, Ll, Cl = H.tolist(), L.tolist(), C.tolist()
-    atr_l = atr.tolist()
+    days = df['Open_time'].dt.day.values.tolist()
 
     fees = TRADE_AMOUNT * FEE_RATE * 2
-    results = {}
-    next_free = 0
     rr = cfg['rr']
+    trades = []
+    open_trade = None
+    next_free = 0
 
-    for idx in np.flatnonzero(sig).tolist():
+    candidates = np.flatnonzero((PAT > 0) & ~np.isnan(ATR)).tolist()
+    for idx in candidates:
         if idx < next_free:
             continue
         if idx >= n - 1:
             break
         entry = Cl[idx]
-        sl_dist = atr_l[idx] * cfg['atr_mult']
+        sl_dist = float(ATR[idx]) * cfg['atr_mult']
+        if sl_dist <= 0:
+            continue
         sl = entry - sl_dist
         tp = entry + sl_dist * rr
         be_active = False
@@ -343,21 +308,94 @@ def history_backtest(df, cfg):
             elif Hl[j] >= tp:
                 kind = 0
                 pnl = TRADE_AMOUNT * ((tp - entry) / entry) - fees
+            elif cfg['exit_bear'] and bool(BEAR[j]):
+                pnl = TRADE_AMOUNT * ((Cl[j] - entry) / entry) - fees
+                kind = 0 if pnl > 0 else 1
             elif cfg['use_be'] and (not be_active) and Hl[j] >= entry + sl_dist * cfg['be_trigger']:
                 be_active = True
                 sl = entry
 
             if kind is not None:
-                rec = results.setdefault((yrs[j], mos[j]), [0.0, 0, 0, 0])
-                rec[0] += pnl
-                rec[kind + 1] += 1
+                trades.append((yrs[j], mos[j], days[j], pnl, kind))
                 next_free = j + 1
                 closed = True
                 break
 
         if not closed:
+            float_pnl = TRADE_AMOUNT * ((Cl[n - 1] - entry) / entry) - fees
+            open_trade = (df['Open_time'].iloc[idx], float_pnl)
             break
 
+    return trades, open_trade
+
+
+def analyze_coin(df, name, cfg, month_start):
+    empty_wk = {1: 0.0, 2: 0.0, 3: 0.0, 4: 0.0, 5: 0.0}
+    min_bars = min_bars_for(cfg)
+    if len(df) < min_bars + 5:
+        return 0, 0, 0, 0.0, 0.0, empty_wk, None
+
+    df = add_patterns(df, cfg)
+    rr = cfg['rr']
+
+    # ----- التوصية الحالية -----
+    live_sig = None
+    for idx, status in [(-2, "مؤكدة (مغلقة)"), (-1, "قيد التشكّل")]:
+        pos = len(df) + idx
+        if pos < min_bars:
+            continue
+        code = int(df['PAT'].iloc[pos])
+        atr = df['ATR'].iloc[pos]
+        if code == 0 or pd.isna(atr):
+            continue
+        entry = float(df['Close'].iloc[pos])
+        sl_dist = float(atr) * cfg['atr_mult']
+        if sl_dist <= 0:
+            continue
+        live_sig = dict(
+            coin=name, status=status, is_closed=(idx == -2),
+            pattern=PAT_NAMES[code], entry=entry,
+            sl=entry - sl_dist, tp=entry + sl_dist * rr,
+            time=str(df['Open_time'].iloc[pos])
+        )
+        break
+
+    # ----- الباكتست (الشهر الحالي) -----
+    trades, open_trade = run_backtest(df, cfg)
+    wins, losses, be_count = 0, 0, 0
+    realized, floating = 0.0, 0.0
+    wk_profits = dict(empty_wk)
+
+    for (y, m, d, pnl, kind) in trades:
+        if y != month_start.year or m != month_start.month:
+            continue
+        realized += pnl
+        wk_idx = min(5, ((d - 1) // 7) + 1)
+        wk_profits[wk_idx] += pnl
+        if kind == 0:
+            wins += 1
+        elif kind == 1:
+            losses += 1
+        else:
+            be_count += 1
+
+    if open_trade is not None and open_trade[0] >= month_start:
+        floating += open_trade[1]
+
+    return wins, losses, be_count, realized, floating, wk_profits, live_sig
+
+
+def history_backtest(df, cfg):
+    """{(سنة، شهر): [صافي، رابحة، خاسرة، تعادل]} — الصفقة تُنسب لشهر إغلاقها"""
+    if len(df) < min_bars_for(cfg) + 5:
+        return {}
+    df = add_patterns(df, cfg)
+    trades, _ = run_backtest(df, cfg)
+    results = {}
+    for (y, m, d, pnl, kind) in trades:
+        rec = results.setdefault((y, m), [0.0, 0, 0, 0])
+        rec[0] += pnl
+        rec[kind + 1] += 1
     return results
 
 
@@ -393,8 +431,9 @@ _, days_in_month = calendar.monthrange(now_utc.year, now_utc.month)
 month_name_ar = ARABIC_MONTHS[now_utc.month]
 
 cfg = dict(
-    buy_req=int(min_buy_ratio), lookback=int(zone_lookback), atr_len=int(atr_len),
-    atr_mult=float(atr_mult), rr=float(rr_ratio), vol_mult=float(vol_mult),
+    atr_len=int(atr_len), atr_mult=float(atr_mult), rr=float(rr_ratio),
+    use_hammer=use_hammer, use_pierce=use_pierce, use_soldiers=use_soldiers,
+    trend_n=int(trend_n), wick_x=float(wick_x), exit_bear=exit_bear,
     use_be=use_be, be_trigger=float(be_trigger),
 )
 
@@ -443,7 +482,18 @@ win_rate = (tot_w / total_trades * 100.0) if total_trades > 0 else 0.0
 net_total = tot_realized + tot_floating
 txt_col, bg_col, brd_col = get_style_colors(net_total)
 
-filters_txt = f"Breakeven {be_trigger}R" if use_be else "بدون فلاتر"
+active = []
+if use_hammer:
+    active.append("مطرقة")
+if use_pierce:
+    active.append("اختراق")
+if use_soldiers:
+    active.append("جنود")
+if exit_bear:
+    active.append("خروج هابط")
+if use_be:
+    active.append(f"BE {be_trigger}R")
+filters_txt = " • ".join(active) if active else "—"
 
 monthly_html = (
     f"<div style='background:{bg_col}; border:2px solid {brd_col}; border-radius:14px; padding:14px; text-align:center; margin-bottom:10px;'>"
@@ -451,7 +501,7 @@ monthly_html = (
     f"<div style='font-size:32px; font-weight:bold; color:{txt_col}; margin:6px 0;'>{format_usd(net_total)}</div>"
     f"<div style='font-size:14px; color:#e2e8f0;'>✅ رابحة: {tot_w} &nbsp;|&nbsp; ❌ خاسرة: {tot_l} &nbsp;|&nbsp; ⚖️ تعادل: {tot_be} &nbsp;|&nbsp; 🎯 النسبة: {win_rate:.1f}%</div>"
     f"<div style='font-size:13px; color:#94a3b8; margin-top:4px;'>محققة: {format_usd(tot_realized)} &nbsp;|&nbsp; عائمة: {format_usd(tot_floating)}</div>"
-    f"<div style='font-size:12px; color:#64748b; margin-top:4px;'>🛡️ {filters_txt}</div>"
+    f"<div style='font-size:12px; color:#64748b; margin-top:4px;'>🕯️ {filters_txt}</div>"
     f"</div>"
 )
 monthly_card_placeholder.markdown(monthly_html, unsafe_allow_html=True)
@@ -485,7 +535,7 @@ if live_signals:
         st.markdown(
             f"<div style='background:rgba(148,163,184,0.08); border:2px solid {border}; border-radius:12px; padding:12px; margin-bottom:10px;'>"
             f"<div style='font-size:18px; font-weight:bold;'>🪙 {s['coin']} <span style='font-size:13px; color:#94a3b8;'>({s['status']})</span></div>"
-            f"<div style='margin-top:6px;'>💪 ضغط الشراء: <b>{s['buy_ratio']}%</b></div>"
+            f"<div style='margin-top:6px;'>🕯️ النموذج: <b>{s['pattern']}</b></div>"
             f"<div>🔵 الدخول: <b>{format_price(s['entry'])}</b></div>"
             f"<div>🟢 الهدف (TP): <b>{format_price(s['tp'])}</b></div>"
             f"<div>🔴 وقف الخسارة (SL): <b>{format_price(s['sl'])}</b></div>"
