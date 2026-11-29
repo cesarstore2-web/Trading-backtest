@@ -107,6 +107,9 @@ def setting_bool(label, key, default):
 ALLOW_SELL = setting_bool("تفعيل صفقات SELL (بيع على المكشوف)", "allow_sell", False)
 TREND_FILTER = setting_bool("تفعيل فلتر الاتجاه (شراء فوق EMA فقط، وبيع تحتها)", "trend_filter", True)
 TREND_EMA = int(setting("طول EMA لفلتر الاتجاه:", "trend_ema", 200, min_value=5, max_value=1000, step=5))
+BE_ON = setting_bool("تفعيل Breakeven (نقل الوقف إلى سعر الدخول)", "be_on", False)
+BE_R = setting("تفعيل Breakeven عند ربح (R):", "be_r", 1.0, min_value=0.1, max_value=10.0, step=0.1, format="%.1f")
+BE_TRIGGER = BE_R if BE_ON else 0.0
 
 
 # ───────────────────── البيانات ─────────────────────
@@ -227,12 +230,15 @@ def find_signals(df, depth, back, min_bars, dev_ticks, tick):
     return sigs
 
 
-def simulate(df, sigs, atr, sl_mult, rr, risk_usd, allow_sell, name, trend=None):
-    """مخاطرة ثابتة risk_usd لكل صفقة. إن كان ONE_TRADE_PER_COIN=True تُتجاهل الإشارات أثناء صفقة مفتوحة."""
+def simulate(df, sigs, atr, sl_mult, rr, risk_usd, allow_sell, name, trend=None, be_r=0.0):
+    """مخاطرة ثابتة risk_usd لكل صفقة.
+    be_r > 0: عند بلوغ السعر ربح be_r×R يُنقل الوقف إلى سعر الدخول (من الشمعة التالية)،
+    فإن عاد السعر إليه تُغلق الصفقة بالتعادل (BE) بربح 0."""
     h, l, c = df["high"].values, df["low"].values, df["close"].values
     times = df["time"]
     n = len(df)
     out, busy = [], -1
+    first = lambda arr: int(arr[0]) if arr.size else None  # noqa: E731
     for s in sigs:
         i, e = s["i"], s["entry"]
         if ONE_TRADE_PER_COIN and i <= busy:
@@ -250,17 +256,32 @@ def simulate(df, sigs, atr, sl_mult, rr, risk_usd, allow_sell, name, trend=None)
         sl = e - risk if buy else e + risk
         tp = e + risk * rr if buy else e - risk * rr
         lo, hi = l[i + 1:], h[i + 1:]
-        sl_hits = np.flatnonzero(lo <= sl) if buy else np.flatnonzero(hi >= sl)
-        tp_hits = np.flatnonzero(hi >= tp) if buy else np.flatnonzero(lo <= tp)
-        js = int(sl_hits[0]) if sl_hits.size else None
-        jt = int(tp_hits[0]) if tp_hits.size else None
-        status, exit_time, pnl = "OPEN", None, None
-        if js is not None or jt is not None:
+        js = first(np.flatnonzero(lo <= sl) if buy else np.flatnonzero(hi >= sl))
+        jt = first(np.flatnonzero(hi >= tp) if buy else np.flatnonzero(lo <= tp))
+        jb = None
+        if be_r and be_r < rr:
+            trig = e + risk * be_r if buy else e - risk * be_r
+            jb = first(np.flatnonzero(hi >= trig) if buy else np.flatnonzero(lo <= trig))
+
+        status, exit_time, pnl, j = "OPEN", None, None, None
+        if jb is not None and (js is None or jb < js):
+            # تفعيل Breakeven قبل وقف الخسارة: الوقف الجديد = سعر الدخول
+            nxt_lo, nxt_hi = lo[jb + 1:], hi[jb + 1:]
+            jbe = first(np.flatnonzero(nxt_lo <= e) if buy else np.flatnonzero(nxt_hi >= e))
+            jbe = jbe + jb + 1 if jbe is not None else None
+            if jt is not None and (jbe is None or jt < jbe):
+                status, pnl, j = "TP", risk_usd * rr, jt
+            elif jbe is not None:
+                status, pnl, j = "BE", 0.0, jbe
+        elif js is not None or jt is not None:
             win = jt is not None and (js is None or jt < js)  # عند التزامن نعتبرها خسارة
-            j = i + 1 + (jt if win else js)
             status = "TP" if win else "SL"
-            exit_time = times.iloc[j]
             pnl = risk_usd * rr if win else -risk_usd
+            j = jt if win else js
+
+        if j is not None:
+            j = i + 1 + j
+            exit_time = times.iloc[j]
             busy = j
         else:
             busy = n
@@ -273,7 +294,7 @@ def simulate(df, sigs, atr, sl_mult, rr, risk_usd, allow_sell, name, trend=None)
 
 
 @st.cache_data(ttl=600, show_spinner=False)
-def compute(interval, mins, atr_sl, rr, allow_sell, trend_filter, trend_ema):
+def compute(interval, mins, atr_sl, rr, allow_sell, trend_filter, trend_ema, be_r):
     """يحسب كل العملات بالتوازي. النتيجة تُخزَّن 10 دقائق."""
     def work(item):
         name, sym = item
@@ -283,7 +304,7 @@ def compute(interval, mins, atr_sl, rr, allow_sell, trend_filter, trend_ema):
             atr = atr_sma(df, ATR_LEN)
             trend = df["close"].ewm(span=trend_ema, adjust=False).mean() if trend_filter else None
             sigs = find_signals(df, DEPTH, BACKSTEP, MIN_BARS, DEV_TICKS, tick)
-            tr = simulate(df, sigs, atr, atr_sl, rr, RISK_USD, allow_sell, name, trend)
+            tr = simulate(df, sigs, atr, atr_sl, rr, RISK_USD, allow_sell, name, trend, be_r)
             return name, tr, df["time"].iloc[-1], None
         except Exception as e:  # noqa: BLE001
             return name, [], None, str(e)[:120]
@@ -314,40 +335,37 @@ def cls(v):
 
 def render(interval, mins):
     with st.spinner("جاري جلب البيانات... (أول تشغيل قد يستغرق دقيقة، وبعدها يصبح سريعًا)"):
-        trades, errors, last_candle = compute(interval, mins, ATR_SL, RR, ALLOW_SELL, TREND_FILTER, TREND_EMA)
+        trades, errors, last_candle = compute(interval, mins, ATR_SL, RR, ALLOW_SELL, TREND_FILTER, TREND_EMA, BE_TRIGGER)
 
     T = pd.DataFrame(trades)
     now = datetime.now(timezone.utc)
     dim = calendar.monthrange(now.year, now.month)[1]
 
-    realized, floating, wins, losses = 0.0, 0.0, 0, 0
+    realized, floating, wins, losses, be = 0.0, 0.0, 0, 0, 0
     monthly = {m: 0.0 for m in range(1, now.month + 1)}
-    weeks = [0.0] * 5
     if not T.empty:
         closed = T[T["status"] != "OPEN"]
-        closed = closed[(closed["exit"].dt.year == now.year) & (closed["exit"].dt.month == now.month)]
+        closed = closed[closed["exit"].dt.year == now.year]
         realized = float(closed["pnl"].sum())
         wins = int((closed["status"] == "TP").sum())
         losses = int((closed["status"] == "SL").sum())
-        for _, r in closed.iterrows():
-            weeks[min((r["exit"].day - 1) // 7, 4)] += r["pnl"]
+        be = int((closed["status"] == "BE").sum())
         floating = float(T[T["status"] == "OPEN"]["pnl"].sum())
-        yr = T[T["status"] != "OPEN"]
-        yr = yr[yr["exit"].dt.year == now.year]
-        for m, v in yr.groupby(yr["exit"].dt.month)["pnl"].sum().items():
+        for m, v in closed.groupby(closed["exit"].dt.month)["pnl"].sum().items():
             monthly[int(m)] = float(v)
         monthly[now.month] += floating  # العائمة تُحسب في الشهر الحالي
 
     total = realized + floating
     cnt = wins + losses
     rate = (wins / cnt * 100) if cnt else 0.0
+    be_txt = f" &nbsp;|&nbsp; ➖ تعادل: {be}" if be else ""
 
     st.markdown(
         f"""
 <div class="month-card {'neg' if total < 0 else ''}">
-  <div class="t">📅 أداء شهر {AR_MONTHS[now.month - 1]} {now.year} — فريم {interval}</div>
+  <div class="t">📅 أداء سنة {now.year} — فريم {interval}</div>
   <div class="big {cls(total)}"><span class="num">{money(total)}</span></div>
-  <div class="stats">✅ رابحة: {wins} &nbsp;|&nbsp; ❌ خاسرة: {losses} &nbsp;|&nbsp;
+  <div class="stats">✅ رابحة: {wins} &nbsp;|&nbsp; ❌ خاسرة: {losses}{be_txt} &nbsp;|&nbsp;
     🎯 النسبة: <span class="num">{rate:.1f}%</span></div>
   <div class="sub">محققة: <span class="num">{money(realized)}</span> &nbsp;|&nbsp;
     عائمة: <span class="num">{money(floating)}</span></div>
@@ -356,15 +374,11 @@ def render(interval, mins):
         unsafe_allow_html=True,
     )
 
-    ranges = [(1, 7), (8, 14), (15, 21), (22, 28), (29, dim)]
     boxes = ""
-    for k, (a, b) in enumerate(ranges):
-        if a > dim:
-            break
-        v = weeks[k]
+    for m, v in list(monthly.items())[-4:]:  # آخر 4 شهور
         c = "g" if v > 0.005 else "r" if v < -0.005 else ""
-        boxes += (f'<div class="wk {c}"><div class="a">أسبوع {k + 1}</div>'
-                  f'<div class="b">{a}-{b}</div>'
+        boxes += (f'<div class="wk {c}"><div class="a">{AR_MONTHS[m - 1]}</div>'
+                  f'<div class="b">{now.year}</div>'
                   f'<div class="c {cls(v)}"><span class="num">{money(v)}</span></div></div>')
     st.markdown(f'<div class="weeks">{boxes}</div>', unsafe_allow_html=True)
 
