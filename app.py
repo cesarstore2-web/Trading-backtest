@@ -6,14 +6,22 @@ import requests
 import calendar
 from datetime import datetime, timezone
 
-st.set_page_config(page_title="ماسح نماذج الشموع", layout="centered")
+st.set_page_config(page_title="ماسح موجات إليوت", layout="centered")
 st.markdown("<style>.main .block-container { direction: rtl; text-align: right; }</style>", unsafe_allow_html=True)
 
 TRADE_AMOUNT = 100.0
 FEE_RATE = 0.001
 HISTORY_MONTHS = 12
 
-PAT_NAMES = {1: "المطرقة", 2: "خط الاختراق", 3: "الجنود الثلاثة البيض"}
+# ---------- ثوابت الاستراتيجية (غير ظاهرة في الإعدادات) ----------
+ENTRY_AT = "wave2_start"   # "wave2_start" = بداية الموجة 2  |  "wave2_end" = نهاية الموجة 2 (بداية الموجة 3)
+PIVOT_LEN = 5              # عدد الشموع على كل جانب لتأكيد القمة/القاع
+MIN_LEG_ATR = 3.0          # أقل طول للموجة 1 (× ATR)
+PRE_LOOKBACK = 20          # بداية الموجة 1 يجب أن تكون أدنى قاع في آخر N شمعة
+RETR_MIN = 0.382           # أدنى تصحيح للموجة 2 (يُستعمل في wave2_end)
+RETR_MAX = 0.786           # أقصى تصحيح مسموح للموجة 2
+
+WAVE_LABEL = "بداية الموجة 2" if ENTRY_AT == "wave2_start" else "نهاية الموجة 2"
 
 try:
     TELEGRAM_BOT_TOKEN = st.secrets.get("TELEGRAM_BOT_TOKEN", "")
@@ -43,16 +51,17 @@ def format_price(p):
 
 
 def send_alert(sig, tf):
-    alert_key = f"{sig['coin']}_{sig['time']}_{sig['status']}_{sig['pattern']}"
+    alert_key = f"{sig['coin']}_{sig['time']}_{sig['status']}"
     if alert_key in st.session_state.sent_alerts:
         return
     lines = [
         f"🚨 *توصية شراء ({tf})*",
         "",
         f"🪙 *العملة:* `{sig['coin']}`",
-        f"🕯️ *النموذج:* {sig['pattern']}",
-        f"📌 *الحالة:* {sig['status']}",
-        f"🔵 *الدخول:* `{format_price(sig['entry'])}`",
+        f"🌊 *الدخول:* {WAVE_LABEL}",
+        f"📍 *بداية الموجة 1:* `{format_price(sig['w0'])}`",
+        f"📍 *قمة الموجة 1:* `{format_price(sig['w1'])}`",
+        f"🔵 *سعر الدخول:* `{format_price(sig['entry'])}`",
         f"🟢 *الهدف (TP):* `{format_price(sig['tp'])}`",
         f"🔴 *وقف الخسارة (SL):* `{format_price(sig['sl'])}`",
     ]
@@ -76,32 +85,13 @@ ARABIC_MONTHS = {
     9: "سبتمبر", 10: "أكتوبر", 11: "نوفمبر", 12: "ديسمبر"
 }
 
-st.markdown("<h2 style='text-align:center; margin-bottom:14px;'>🕯️ ماسح نماذج الشموع — العملات الحلال</h2>", unsafe_allow_html=True)
+st.markdown("<h2 style='text-align:center; margin-bottom:14px;'>🌊 ماسح موجات إليوت — العملات الحلال</h2>", unsafe_allow_html=True)
 
 monthly_card_placeholder = st.empty()
 weeks_grid_placeholder = st.empty()
 
 with st.expander("⚙️ الإعدادات", expanded=False):
     timeframe = st.selectbox("الإطار الزمني:", ["5m", "15m", "30m", "1h", "4h"], index=3)
-
-    st.markdown("**🕯️ نماذج الدخول (صاعدة)**")
-    p1, p2, p3 = st.columns(3)
-    with p1:
-        use_hammer = st.checkbox("المطرقة", value=True)
-    with p2:
-        use_pierce = st.checkbox("خط الاختراق", value=True)
-    with p3:
-        use_soldiers = st.checkbox("الجنود الثلاثة", value=True)
-
-    t1, t2 = st.columns(2)
-    with t1:
-        trend_n = st.number_input("طول الاتجاه السابق (شموع)", 2, 30, 5, 1)
-    with t2:
-        wick_x = st.number_input("الظل السفلي للمطرقة (× الجسم)", 1.0, 5.0, 2.0, 0.5)
-
-    exit_bear = st.checkbox("الخروج عند نموذج هابط (مشنوق / غطاء سحابي / غربان)", value=True)
-
-    st.markdown("**🛡️ إدارة الصفقة**")
     r1, r2, r3 = st.columns(3)
     with r1:
         atr_len = st.number_input("ATR Length", 2, 100, 15, 1)
@@ -109,12 +99,6 @@ with st.expander("⚙️ الإعدادات", expanded=False):
         atr_mult = st.number_input("ATR Multiplier (SL)", 0.1, 10.0, 2.3, 0.1)
     with r3:
         rr_ratio = st.number_input("Risk-to-Reward (1:X)", 0.1, 10.0, 2.4, 0.1)
-
-    b1, b2 = st.columns(2)
-    with b1:
-        use_be = st.checkbox("Breakeven (نقل SL للدخول)", value=True)
-    with b2:
-        be_trigger = st.number_input("تفعيل عند +R", 0.3, 3.0, 0.9, 0.1)
 
 
 def calc_atr(df, length):
@@ -180,93 +164,102 @@ def get_style_colors(val, neutral_bg="rgba(148, 163, 184, 0.10)", neutral_brd="#
 
 
 def min_bars_for(cfg):
-    return max(cfg['atr_len'], cfg['trend_n'] + 4) + 10
+    return max(cfg['atr_len'], PRE_LOOKBACK) + 3 * PIVOT_LEN + 10
 
 
-def add_patterns(df, cfg):
-    """يحسب نماذج الشموع: PAT (نموذج الدخول 0-3) و BEAR (نموذج هابط للخروج) و ATR"""
-    df = df.copy()
-    O = df['Open'].astype(float)
-    H = df['High'].astype(float)
-    L = df['Low'].astype(float)
-    C = df['Close'].astype(float)
-
-    rng = H - L
-    body = (C - O).abs()
-    top = pd.concat([O, C], axis=1).max(axis=1)
-    bottom = pd.concat([O, C], axis=1).min(axis=1)
-    lower = bottom - L
-    upper = H - top
-
-    n = cfg['trend_n']
-    down = C.shift(1) < C.shift(1 + n)
-    up = C.shift(1) > C.shift(1 + n)
-
-    # المطرقة / الرجل المشنوق (نفس الشكل، الاختلاف في الاتجاه السابق)
-    hammer_shape = (
-        (rng > 0)
-        & (lower >= cfg['wick_x'] * body)
-        & (lower >= 0.5 * rng)
-        & (upper <= np.maximum(0.5 * body, 0.1 * rng))
-    )
-
-    O1, C1 = O.shift(1), C.shift(1)
-    rng1, body1 = rng.shift(1), body.shift(1)
-    mid1 = (O1 + C1) / 2.0
-
-    # خط الاختراق / الغطاء السحابي الداكن
-    piercing = (C1 < O1) & (body1 >= 0.4 * rng1) & (C > O) & (O <= C1) & (C > mid1) & (C < O1) & down
-    cloud = (C1 > O1) & (body1 >= 0.4 * rng1) & (C < O) & (O >= C1) & (C < mid1) & (C > O1) & up
-
-    # الجنود الثلاثة البيض / الغربان السوداء الثلاثة
-    O2, C2 = O.shift(2), C.shift(2)
-    strong = (rng > 0) & (body >= 0.6 * rng)
-    all_strong = strong & strong.shift(1, fill_value=False) & strong.shift(2, fill_value=False)
-
-    soldiers = (
-        all_strong
-        & (C > O) & (C1 > O1) & (C2 > O2)
-        & (C > C1) & (C1 > C2)
-        & (O > O1) & (O < C1) & (O1 > O2) & (O1 < C2)
-        & (C.shift(3) < C.shift(3 + n))
-    )
-    crows = (
-        all_strong
-        & (C < O) & (C1 < O1) & (C2 < O2)
-        & (C < C1) & (C1 < C2)
-        & (O < O1) & (O > C1) & (O1 < O2) & (O1 > C2)
-        & (C.shift(3) > C.shift(3 + n))
-    )
-
-    h_on = (hammer_shape & down & cfg['use_hammer']).values
-    p_on = (piercing & cfg['use_pierce']).values
-    s_on = (soldiers & cfg['use_soldiers']).values
-
-    code = np.zeros(len(df), dtype=int)
-    code = np.where(h_on, 1, code)
-    code = np.where(p_on, 2, code)
-    code = np.where(s_on, 3, code)
-
-    hanging = hammer_shape & up
-    df['PAT'] = code
-    df['BEAR'] = (hanging | cloud | crows).values
-    df['ATR'] = calc_atr(df, cfg['atr_len'])
-    return df
-
-
-def run_backtest(df, cfg):
-    """df جاهز (بعد add_patterns). يعيد (قائمة الصفقات المغلقة، الصفقة المفتوحة)
-    كل صفقة: (سنة، شهر، يوم، ربح، نوع) حيث النوع 0 رابحة، 1 خاسرة، 2 تعادل"""
+def find_wave_events(df, cfg):
+    """يكتشف موجات إليوت الصاعدة ويعيد {فهرس شمعة الدخول: (بداية م1، قمة م1، قاع م2 أو None)}
+    الدخول عند إغلاق شمعة تأكيد القمة/القاع (لا إعادة رسم)."""
     n = len(df)
-    min_bars = min_bars_for(cfg)
-    if n < min_bars + 5:
+    k = PIVOT_LEN
+    events = {}
+    if n < min_bars_for(cfg) + 10:
+        return events
+
+    Hs = df['High'].astype(float)
+    Ls = df['Low'].astype(float)
+    Hv = Hs.values
+    Lv = Ls.values
+    Cv = df['Close'].astype(float).values
+    atr = df['ATR'].values
+
+    ph = (Hs == Hs.rolling(2 * k + 1, center=True).max()).values
+    pl = (Ls == Ls.rolling(2 * k + 1, center=True).min()).values
+
+    # قائمة قمم/قيعان متناوبة: (فهرس، النوع 1 قمة 0 قاع، السعر)
+    piv = []
+    for p in np.flatnonzero(ph | pl).tolist():
+        kinds = []
+        if ph[p]:
+            kinds.append(1)
+        if pl[p]:
+            kinds.append(0)
+        for t in kinds:
+            price = Hv[p] if t == 1 else Lv[p]
+            if piv and piv[-1][1] == t:
+                more_extreme = (t == 1 and price >= piv[-1][2]) or (t == 0 and price <= piv[-1][2])
+                if more_extreme:
+                    piv[-1] = (p, t, price)
+            else:
+                piv.append((p, t, price))
+
+    start_mode = (cfg['entry_at'] == "wave2_start")
+    min_idx = max(cfg['atr_len'], PRE_LOOKBACK) + 5
+
+    for i in range(1, len(piv)):
+        L2 = None
+        if start_mode:
+            if not (piv[i][1] == 1 and piv[i - 1][1] == 0):
+                continue
+            h_idx, _, H1 = piv[i]
+            l_idx, _, L0 = piv[i - 1]
+            c = h_idx + k
+        else:
+            if i < 2:
+                continue
+            if not (piv[i][1] == 0 and piv[i - 1][1] == 1 and piv[i - 2][1] == 0):
+                continue
+            l2_idx, _, L2 = piv[i]
+            h_idx, _, H1 = piv[i - 1]
+            l_idx, _, L0 = piv[i - 2]
+            c = l2_idx + k
+
+        if c >= n or l_idx < min_idx:
+            continue
+
+        leg = H1 - L0
+        a = atr[h_idx]
+        if np.isnan(a) or a <= 0 or leg < MIN_LEG_ATR * a:
+            continue
+
+        # بداية الموجة 1 يجب أن تكون أدنى قاع في آخر PRE_LOOKBACK شمعة
+        if Lv[max(0, l_idx - PRE_LOOKBACK): l_idx + 1].min() < L0:
+            continue
+
+        if start_mode:
+            if Lv[h_idx: c + 1].min() <= L0:
+                continue
+            retr = (H1 - Cv[c]) / leg
+            if Cv[c] >= H1 or retr > RETR_MAX:
+                continue
+        else:
+            retr = (H1 - L2) / leg
+            if L2 <= L0 or retr < RETR_MIN or retr > RETR_MAX:
+                continue
+
+        events[c] = (float(L0), float(H1), None if L2 is None else float(L2))
+
+    return events
+
+
+def run_backtest(df, events, cfg):
+    """يعيد (الصفقات المغلقة، الصفقة المفتوحة). كل صفقة: (سنة، شهر، يوم، ربح، نوع)
+    النوع: 0 رابحة، 1 خاسرة"""
+    n = len(df)
+    if not events:
         return [], None
 
-    PAT = df['PAT'].values.copy()
-    PAT[:min_bars] = 0
     ATR = df['ATR'].values
-    BEAR = df['BEAR'].values
-
     Hl = df['High'].astype(float).values.tolist()
     Ll = df['Low'].astype(float).values.tolist()
     Cl = df['Close'].astype(float).values.tolist()
@@ -280,40 +273,30 @@ def run_backtest(df, cfg):
     open_trade = None
     next_free = 0
 
-    candidates = np.flatnonzero((PAT > 0) & ~np.isnan(ATR)).tolist()
-    for idx in candidates:
+    for idx in sorted(events.keys()):
         if idx < next_free:
             continue
         if idx >= n - 1:
             break
+        if np.isnan(ATR[idx]):
+            continue
         entry = Cl[idx]
         sl_dist = float(ATR[idx]) * cfg['atr_mult']
         if sl_dist <= 0:
             continue
         sl = entry - sl_dist
         tp = entry + sl_dist * rr
-        be_active = False
         closed = False
 
         for j in range(idx + 1, n - 1):
             kind = None
             pnl = 0.0
             if Ll[j] <= sl:
-                if be_active:
-                    kind = 2
-                    pnl = -fees
-                else:
-                    kind = 1
-                    pnl = -(TRADE_AMOUNT * (sl_dist / entry) + fees)
+                kind = 1
+                pnl = -(TRADE_AMOUNT * (sl_dist / entry) + fees)
             elif Hl[j] >= tp:
                 kind = 0
                 pnl = TRADE_AMOUNT * ((tp - entry) / entry) - fees
-            elif cfg['exit_bear'] and bool(BEAR[j]):
-                pnl = TRADE_AMOUNT * ((Cl[j] - entry) / entry) - fees
-                kind = 0 if pnl > 0 else 1
-            elif cfg['use_be'] and (not be_active) and Hl[j] >= entry + sl_dist * cfg['be_trigger']:
-                be_active = True
-                sl = entry
 
             if kind is not None:
                 trades.append((yrs[j], mos[j], days[j], pnl, kind))
@@ -329,40 +312,50 @@ def run_backtest(df, cfg):
     return trades, open_trade
 
 
-def analyze_coin(df, name, cfg, month_start):
-    empty_wk = {1: 0.0, 2: 0.0, 3: 0.0, 4: 0.0, 5: 0.0}
-    min_bars = min_bars_for(cfg)
-    if len(df) < min_bars + 5:
-        return 0, 0, 0, 0.0, 0.0, empty_wk, None
-
-    df = add_patterns(df, cfg)
+def live_signal(df, events, name, cfg):
+    """آخر إشارة مؤكدة خلال آخر 3 شموع مغلقة ولم يُضرب وقفها أو هدفها بعد"""
+    n = len(df)
     rr = cfg['rr']
-
-    # ----- التوصية الحالية -----
-    live_sig = None
-    for idx, status in [(-2, "مؤكدة (مغلقة)"), (-1, "قيد التشكّل")]:
-        pos = len(df) + idx
-        if pos < min_bars:
+    for c in sorted(events.keys(), reverse=True):
+        if c < n - 4 or c > n - 2:
             continue
-        code = int(df['PAT'].iloc[pos])
-        atr = df['ATR'].iloc[pos]
-        if code == 0 or pd.isna(atr):
+        atr = df['ATR'].iloc[c]
+        if pd.isna(atr):
             continue
-        entry = float(df['Close'].iloc[pos])
+        entry = float(df['Close'].iloc[c])
         sl_dist = float(atr) * cfg['atr_mult']
         if sl_dist <= 0:
             continue
-        live_sig = dict(
-            coin=name, status=status, is_closed=(idx == -2),
-            pattern=PAT_NAMES[code], entry=entry,
-            sl=entry - sl_dist, tp=entry + sl_dist * rr,
-            time=str(df['Open_time'].iloc[pos])
-        )
-        break
+        sl = entry - sl_dist
+        tp = entry + sl_dist * rr
 
-    # ----- الباكتست (الشهر الحالي) -----
-    trades, open_trade = run_backtest(df, cfg)
-    wins, losses, be_count = 0, 0, 0
+        later = df.iloc[c + 1:]
+        if len(later) > 0:
+            if float(later['Low'].min()) <= sl or float(later['High'].max()) >= tp:
+                continue
+
+        w0, w1, _ = events[c]
+        return dict(
+            coin=name, status="مؤكدة (مغلقة)", is_closed=True,
+            entry=entry, sl=sl, tp=tp, w0=w0, w1=w1,
+            time=str(df['Open_time'].iloc[c])
+        )
+    return None
+
+
+def analyze_coin(df, name, cfg, month_start):
+    empty_wk = {1: 0.0, 2: 0.0, 3: 0.0, 4: 0.0, 5: 0.0}
+    if len(df) < min_bars_for(cfg) + 10:
+        return 0, 0, 0, 0.0, 0.0, empty_wk, None
+
+    df = df.copy()
+    df['ATR'] = calc_atr(df, cfg['atr_len'])
+    events = find_wave_events(df, cfg)
+
+    live_sig = live_signal(df, events, name, cfg)
+
+    trades, open_trade = run_backtest(df, events, cfg)
+    wins, losses = 0, 0
     realized, floating = 0.0, 0.0
     wk_profits = dict(empty_wk)
 
@@ -374,26 +367,26 @@ def analyze_coin(df, name, cfg, month_start):
         wk_profits[wk_idx] += pnl
         if kind == 0:
             wins += 1
-        elif kind == 1:
-            losses += 1
         else:
-            be_count += 1
+            losses += 1
 
     if open_trade is not None and open_trade[0] >= month_start:
         floating += open_trade[1]
 
-    return wins, losses, be_count, realized, floating, wk_profits, live_sig
+    return wins, losses, 0, realized, floating, wk_profits, live_sig
 
 
 def history_backtest(df, cfg):
-    """{(سنة، شهر): [صافي، رابحة، خاسرة، تعادل]} — الصفقة تُنسب لشهر إغلاقها"""
-    if len(df) < min_bars_for(cfg) + 5:
+    """{(سنة، شهر): [صافي، رابحة، خاسرة]} — الصفقة تُنسب لشهر إغلاقها"""
+    if len(df) < min_bars_for(cfg) + 10:
         return {}
-    df = add_patterns(df, cfg)
-    trades, _ = run_backtest(df, cfg)
+    df = df.copy()
+    df['ATR'] = calc_atr(df, cfg['atr_len'])
+    events = find_wave_events(df, cfg)
+    trades, _ = run_backtest(df, events, cfg)
     results = {}
     for (y, m, d, pnl, kind) in trades:
-        rec = results.setdefault((y, m), [0.0, 0, 0, 0])
+        rec = results.setdefault((y, m), [0.0, 0, 0])
         rec[0] += pnl
         rec[kind + 1] += 1
     return results
@@ -416,8 +409,8 @@ def monthly_history(cfg):
                 data_start = first_t
             res = history_backtest(df, cfg)
             for key, rec in res.items():
-                tot = months.setdefault(key, [0.0, 0, 0, 0])
-                for k in range(4):
+                tot = months.setdefault(key, [0.0, 0, 0])
+                for k in range(3):
                     tot[k] += rec[k]
         except Exception:
             failed.append(name)
@@ -432,12 +425,10 @@ month_name_ar = ARABIC_MONTHS[now_utc.month]
 
 cfg = dict(
     atr_len=int(atr_len), atr_mult=float(atr_mult), rr=float(rr_ratio),
-    use_hammer=use_hammer, use_pierce=use_pierce, use_soldiers=use_soldiers,
-    trend_n=int(trend_n), wick_x=float(wick_x), exit_bear=exit_bear,
-    use_be=use_be, be_trigger=float(be_trigger),
+    entry_at=ENTRY_AT,
 )
 
-tot_w, tot_l, tot_be = 0, 0, 0
+tot_w, tot_l = 0, 0
 tot_realized, tot_floating = 0.0, 0.0
 agg_weeks = {1: 0.0, 2: 0.0, 3: 0.0, 4: 0.0, 5: 0.0}
 live_signals = []
@@ -455,17 +446,16 @@ with st.spinner("جاري تحديث البيانات..."):
             if not last_candle_str and len(df_k) >= 2:
                 last_candle_str = df_k.iloc[-2]['Open_time'].strftime("%d-%m-%Y %H:%M UTC")
 
-            w, l, be_c, r_prof, f_prof, w_profs, sig = analyze_coin(df_k, name, cfg, month_start_utc)
+            w, l, _, r_prof, f_prof, w_profs, sig = analyze_coin(df_k, name, cfg, month_start_utc)
             tot_w += w
             tot_l += l
-            tot_be += be_c
             tot_realized += r_prof
             tot_floating += f_prof
             for k in range(1, 6):
                 agg_weeks[k] += w_profs[k]
 
             coin_stats.append(dict(
-                name=name, w=w, l=l, be=be_c,
+                name=name, w=w, l=l,
                 real=r_prof, flt=f_prof, net=r_prof + f_prof
             ))
 
@@ -477,31 +467,18 @@ with st.spinner("جاري تحديث البيانات..."):
             continue
 
 # ---------- بطاقة الشهر ----------
-total_trades = tot_w + tot_l + tot_be
+total_trades = tot_w + tot_l
 win_rate = (tot_w / total_trades * 100.0) if total_trades > 0 else 0.0
 net_total = tot_realized + tot_floating
 txt_col, bg_col, brd_col = get_style_colors(net_total)
-
-active = []
-if use_hammer:
-    active.append("مطرقة")
-if use_pierce:
-    active.append("اختراق")
-if use_soldiers:
-    active.append("جنود")
-if exit_bear:
-    active.append("خروج هابط")
-if use_be:
-    active.append(f"BE {be_trigger}R")
-filters_txt = " • ".join(active) if active else "—"
 
 monthly_html = (
     f"<div style='background:{bg_col}; border:2px solid {brd_col}; border-radius:14px; padding:14px; text-align:center; margin-bottom:10px;'>"
     f"<div style='font-size:15px; color:#94a3b8;'>📅 أداء شهر {month_name_ar} {now_utc.year} — فريم {timeframe}</div>"
     f"<div style='font-size:32px; font-weight:bold; color:{txt_col}; margin:6px 0;'>{format_usd(net_total)}</div>"
-    f"<div style='font-size:14px; color:#e2e8f0;'>✅ رابحة: {tot_w} &nbsp;|&nbsp; ❌ خاسرة: {tot_l} &nbsp;|&nbsp; ⚖️ تعادل: {tot_be} &nbsp;|&nbsp; 🎯 النسبة: {win_rate:.1f}%</div>"
+    f"<div style='font-size:14px; color:#e2e8f0;'>✅ رابحة: {tot_w} &nbsp;|&nbsp; ❌ خاسرة: {tot_l} &nbsp;|&nbsp; 🎯 النسبة: {win_rate:.1f}%</div>"
     f"<div style='font-size:13px; color:#94a3b8; margin-top:4px;'>محققة: {format_usd(tot_realized)} &nbsp;|&nbsp; عائمة: {format_usd(tot_floating)}</div>"
-    f"<div style='font-size:12px; color:#64748b; margin-top:4px;'>🕯️ {filters_txt}</div>"
+    f"<div style='font-size:12px; color:#64748b; margin-top:4px;'>🌊 إليوت — الدخول: {WAVE_LABEL}</div>"
     f"</div>"
 )
 monthly_card_placeholder.markdown(monthly_html, unsafe_allow_html=True)
@@ -531,12 +508,12 @@ if last_candle_str:
 
 if live_signals:
     for s in live_signals:
-        border = "#22c55e" if s['is_closed'] else "#f59e0b"
         st.markdown(
-            f"<div style='background:rgba(148,163,184,0.08); border:2px solid {border}; border-radius:12px; padding:12px; margin-bottom:10px;'>"
+            f"<div style='background:rgba(148,163,184,0.08); border:2px solid #22c55e; border-radius:12px; padding:12px; margin-bottom:10px;'>"
             f"<div style='font-size:18px; font-weight:bold;'>🪙 {s['coin']} <span style='font-size:13px; color:#94a3b8;'>({s['status']})</span></div>"
-            f"<div style='margin-top:6px;'>🕯️ النموذج: <b>{s['pattern']}</b></div>"
-            f"<div>🔵 الدخول: <b>{format_price(s['entry'])}</b></div>"
+            f"<div style='margin-top:6px;'>🌊 الدخول: <b>{WAVE_LABEL}</b></div>"
+            f"<div>📍 بداية الموجة 1: <b>{format_price(s['w0'])}</b> &nbsp;|&nbsp; قمتها: <b>{format_price(s['w1'])}</b></div>"
+            f"<div>🔵 سعر الدخول: <b>{format_price(s['entry'])}</b></div>"
             f"<div>🟢 الهدف (TP): <b>{format_price(s['tp'])}</b></div>"
             f"<div>🔴 وقف الخسارة (SL): <b>{format_price(s['sl'])}</b></div>"
             f"</div>",
@@ -554,7 +531,7 @@ def coin_row_html(c):
         f"background:{b_c}; border:1px solid {br_c}; border-radius:10px; padding:8px 12px; margin-bottom:6px;'>"
         f"<div>"
         f"<div style='font-size:15px; font-weight:bold;'>🪙 {c['name']}</div>"
-        f"<div style='font-size:12px; color:#94a3b8;'>✅ {c['w']} &nbsp; ❌ {c['l']} &nbsp; ⚖️ {c['be']}</div>"
+        f"<div style='font-size:12px; color:#94a3b8;'>✅ {c['w']} &nbsp; ❌ {c['l']}</div>"
         f"</div>"
         f"<div style='text-align:left;'>"
         f"<div style='font-size:16px; font-weight:bold; color:{t_c};'>{format_usd(c['net'])}</div>"
@@ -588,14 +565,14 @@ else:
 
 # ---------- صافي الأشهر السابقة (1h فقط) ----------
 def month_row_html(year, month, rec):
-    net, w, l, be = rec
+    net, w, l = rec
     t_c, b_c, br_c = get_style_colors(net)
     return (
         f"<div style='display:flex; justify-content:space-between; align-items:center; "
         f"background:{b_c}; border:1px solid {br_c}; border-radius:10px; padding:8px 12px; margin-bottom:6px;'>"
         f"<div>"
         f"<div style='font-size:15px; font-weight:bold;'>📅 {ARABIC_MONTHS[month]} {year}</div>"
-        f"<div style='font-size:12px; color:#94a3b8;'>✅ {w} &nbsp; ❌ {l} &nbsp; ⚖️ {be}</div>"
+        f"<div style='font-size:12px; color:#94a3b8;'>✅ {w} &nbsp; ❌ {l}</div>"
         f"</div>"
         f"<div style='font-size:17px; font-weight:bold; color:{t_c};'>{format_usd(net)}</div>"
         f"</div>"
