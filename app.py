@@ -71,7 +71,7 @@ def send_alert(sig):
     lines = [
         f"🚨 *توصية {icon} {sig['direction']} (4H)*",
         "",
-        f"🪙 *العملة:* `{sig['coin']}`",
+        f"🪙 *الزوج:* `{sig['coin']}`",
         f"🤖 *الثقة:* {sig['conf']:.1f}%",
         f"🎯 *دقة النموذج التاريخية:* {sig['acc']:.1f}%",
         f"🔵 *الدخول:* `{format_price(sig['entry'])}`",
@@ -82,14 +82,17 @@ def send_alert(sig):
         st.session_state.sent_alerts.add(alert_key)
 
 
-HALAL_COINS = {
-    "BTC-USD": "Bitcoin", "ETH-USD": "Ethereum", "SOL-USD": "Solana",
-    "AVAX-USD": "Avalanche", "NEAR-USD": "NEAR", "SUI20947-USD": "Sui",
-    "APT21794-USD": "Aptos", "INJ-USD": "Injective", "SEI-USD": "Sei",
-    "RENDER-USD": "Render", "ARB11841-USD": "Arbitrum",
-    "DOT-USD": "Polkadot", "LINK-USD": "Chainlink", "ADA-USD": "Cardano",
-    "HBAR-USD": "Hedera", "XLM-USD": "Stellar", "ZEC-USD": "Zcash",
-    "XRP-USD": "XRP"
+# الأصول المستهدفة: عملة -> (زوج Binance، رمز Yahoo الاحتياطي)
+ASSETS = {
+    "BTC": ("BTCUSDT", "BTC-USD"),
+    "ETH": ("ETHUSDT", "ETH-USD"),
+    "SOL": ("SOLUSDT", "SOL-USD"),
+    "XRP": ("XRPUSDT", "XRP-USD"),
+    "ADA": ("ADAUSDT", "ADA-USD"),
+    "XLM": ("XLMUSDT", "XLM-USD"),
+    "HBAR": ("HBARUSDT", "HBAR-USD"),
+    "LTC": ("LTCUSDT", "LTC-USD"),
+    "ZEC": ("ZECUSDT", "ZEC-USD"),
 }
 
 st.markdown("<h2 style='text-align:center; margin-bottom:14px;'>🤖 ماسح التنبؤ بالذكاء الاصطناعي — فريم 4H</h2>", unsafe_allow_html=True)
@@ -122,6 +125,63 @@ def normalize_df(df):
     else:
         df.index = df.index.tz_convert('UTC')
     return df
+
+
+def load_4h_binance(symbol):
+    """شموع 4H من واجهة Binance العامة (آخر CANDLES شمعة مغلقة)"""
+    url = "https://data-api.binance.vision/api/v3/klines"
+    r = requests.get(url, params=dict(symbol=symbol, interval="4h", limit=CANDLES + 1), timeout=15)
+    if r.status_code != 200:
+        return None
+    data = r.json()
+    if not isinstance(data, list) or len(data) < 100:
+        return None
+
+    df = pd.DataFrame(data).iloc[:, :7]
+    df.columns = ['Open_time', 'Open', 'High', 'Low', 'Close', 'Volume', 'Close_time']
+    for col in ['Open', 'High', 'Low', 'Close', 'Volume']:
+        df[col] = df[col].astype(float)
+
+    now_ms = datetime.now(timezone.utc).timestamp() * 1000.0
+    if float(df['Close_time'].iloc[-1]) > now_ms:
+        df = df.iloc[:-1]
+
+    df['Open_time'] = pd.to_datetime(df['Open_time'], unit='ms', utc=True)
+    df = df.tail(CANDLES).reset_index(drop=True)
+    return df[['Open_time', 'Open', 'High', 'Low', 'Close', 'Volume']]
+
+
+def load_4h_yahoo(ticker):
+    """بديل: شموع 1h من Yahoo تُجمَّع إلى 4H"""
+    raw = yf.download(ticker, period="150d", interval="1h", progress=False)
+    if raw is None or raw.empty:
+        return None
+    raw = normalize_df(raw)
+    df4 = raw.resample('4h').agg({'Open': 'first', 'High': 'max', 'Low': 'min', 'Close': 'last', 'Volume': 'sum'}).dropna()
+
+    now = datetime.now(timezone.utc)
+    if len(df4) > 0 and df4.index[-1] + pd.Timedelta(hours=4) > now:
+        df4 = df4.iloc[:-1]
+
+    df4 = df4.tail(CANDLES).reset_index()
+    df4 = df4.rename(columns={df4.columns[0]: 'Open_time'})
+    return df4[['Open_time', 'Open', 'High', 'Low', 'Close', 'Volume']]
+
+
+def load_4h(symbol, yahoo_ticker):
+    try:
+        df = load_4h_binance(symbol)
+        if df is not None and len(df) >= 200:
+            return df, "Binance"
+    except Exception:
+        pass
+    try:
+        df = load_4h_yahoo(yahoo_ticker)
+        if df is not None and len(df) >= 200:
+            return df, "Yahoo"
+    except Exception:
+        pass
+    return None, ""
 
 
 def build_features(df):
@@ -164,25 +224,12 @@ LGB_ROUNDS = 150
 
 
 @st.cache_data(ttl=900, show_spinner=False)
-def train_coin(ticker):
+def train_coin(symbol, yahoo_ticker):
     """يسحب آخر 720 شمعة 4H، يدرّب النموذج (80/20) ويعيد الدقة والتنبؤات"""
-    raw = yf.download(ticker, period="150d", interval="1h", progress=False)
-    if raw is None or raw.empty:
+    df4, source = load_4h(symbol, yahoo_ticker)
+    if df4 is None:
         return None
-    raw = normalize_df(raw)
-    df4 = raw.resample('4h').agg({'Open': 'first', 'High': 'max', 'Low': 'min', 'Close': 'last', 'Volume': 'sum'}).dropna()
-
-    # استبعاد الشمعة قيد التشكّل
-    now = datetime.now(timezone.utc)
-    if len(df4) > 0 and df4.index[-1] + pd.Timedelta(hours=4) > now:
-        df4 = df4.iloc[:-1]
-
-    df4 = df4.tail(CANDLES)
-    if len(df4) < 200:
-        return None
-
-    df4 = df4.reset_index()
-    df4 = df4.rename(columns={df4.columns[0]: 'Open_time'})
+    df4 = df4.reset_index(drop=True)
 
     feats, atr = build_features(df4)
     df4['ATR'] = atr
@@ -220,7 +267,7 @@ def train_coin(ticker):
         acc=acc, test_pos=test_pos, p_test=p_test, p_live=p_live,
         last_time=str(df4['Open_time'].iloc[-1]),
         last_close=float(C.iloc[-1]), last_atr=float(df4['ATR'].iloc[-1]),
-        n_test=len(X_test),
+        n_test=len(X_test), source=source,
     )
 
 
@@ -299,19 +346,22 @@ def simulate_test(res, min_conf, allow_short):
 coin_rows = []
 live_signals = []
 failed_coins = []
+sources_used = set()
 tot_w, tot_l = 0, 0
 tot_real, tot_float = 0.0, 0.0
 n_included = 0
 test_candles = 0
 
 with st.spinner("جاري تدريب النماذج وتحديث البيانات..."):
-    for ticker, name in HALAL_COINS.items():
+    for base, (symbol, yahoo_ticker) in ASSETS.items():
+        name = f"{base}/USDT"
         try:
-            res = train_coin(ticker)
+            res = train_coin(symbol, yahoo_ticker)
             if res is None:
                 failed_coins.append(name)
                 continue
 
+            sources_used.add(res['source'])
             acc_pct = res['acc'] * 100.0
             test_candles = max(test_candles, res['n_test'])
             included = acc_pct >= min_acc
@@ -331,7 +381,7 @@ with st.spinner("جاري تدريب النماذج وتحديث البيانا�
 
             coin_rows.append(dict(
                 name=name, acc=acc_pct, direction=direction, conf=conf,
-                w=w, l=l, net=real + flt, included=included,
+                w=w, l=l, net=real + flt, included=included, source=res['source'],
             ))
 
             passes = (
@@ -369,16 +419,13 @@ summary_html = (
     f"<div style='font-size:32px; font-weight:bold; color:{txt_col}; margin:6px 0;'>{format_usd(net_total)}</div>"
     f"<div style='font-size:14px; color:#e2e8f0;'>✅ رابحة: {tot_w} &nbsp;|&nbsp; ❌ خاسرة: {tot_l} &nbsp;|&nbsp; 🎯 النسبة: {win_rate:.1f}%</div>"
     f"<div style='font-size:13px; color:#94a3b8; margin-top:4px;'>محققة: {format_usd(tot_real)} &nbsp;|&nbsp; عائمة: {format_usd(tot_float)}</div>"
-    f"<div style='font-size:12px; color:#64748b; margin-top:4px;'>🤖 LightGBM • ثقة ≥ {min_conf}% • دقة ≥ {min_acc}% • {n_included} عملة</div>"
+    f"<div style='font-size:12px; color:#64748b; margin-top:4px;'>🤖 LightGBM • ثقة ≥ {min_conf}% • دقة ≥ {min_acc}% • {n_included} من {len(ASSETS)} عملات</div>"
     f"</div>"
 )
 summary_placeholder.markdown(summary_html, unsafe_allow_html=True)
 
 # ---------- التوصيات الحالية ----------
 st.markdown("### 🚨 التوصيات الحالية")
-last_time_txt = ""
-for r in coin_rows:
-    pass
 if live_signals:
     st.caption(f"مبنية على آخر شمعة 4H مغلقة: {live_signals[0]['time'][:16]} UTC")
     for s in sorted(live_signals, key=lambda x: x['conf'], reverse=True):
@@ -439,6 +486,14 @@ if coin_rows:
     st.markdown("".join(coin_row_html(c) for c in inc + exc), unsafe_allow_html=True)
 else:
     st.info("لا توجد بيانات لعرض التفصيل.")
+
+if sources_used:
+    labels = []
+    if "Binance" in sources_used:
+        labels.append("Binance (أزواج USDT)")
+    if "Yahoo" in sources_used:
+        labels.append("Yahoo (سعر بالدولار ≈ USDT)")
+    st.caption("مصدر البيانات: " + " + ".join(labels))
 
 if failed_coins:
     st.warning("تعذّر جلب بيانات أو تدريب نموذج: " + "، ".join(failed_coins))
