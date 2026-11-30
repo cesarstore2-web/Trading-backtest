@@ -25,10 +25,8 @@ TIMEFRAMES = {
 }
 
 PAIRS = {
-    "Bitcoin": "BTCUSDT", "Ethereum": "ETHUSDT", "Solana": "SOLUSDT",
-    "NEAR": "NEARUSDT", "Injective": "INJUSDT", "Celestia": "TIAUSDT",
-    "Arbitrum": "ARBUSDT", "Chainlink": "LINKUSDT", "Cardano": "ADAUSDT",
-    "Hedera": "HBARUSDT",
+    "Ethereum": "ETHUSDT", "NEAR": "NEARUSDT", "Injective": "INJUSDT",
+    "Chainlink": "LINKUSDT", "Hedera": "HBARUSDT",
 }
 BASES = ["https://data-api.binance.vision", "https://api.binance.com"]
 AR_MONTHS = ["يناير", "فبراير", "مارس", "أبريل", "مايو", "يونيو",
@@ -98,13 +96,13 @@ def setting_bool(label, key, default):
     return v
 
 
-ATR_SL = setting("ATR SL:", "atr_sl", 2.8, min_value=0.1, max_value=10.0, step=0.1, format="%.2f")
-RR = setting("R : R :", "rr", 5.9, min_value=0.1, max_value=10.0, step=0.1, format="%.2f")
+ATR_SL = setting("ATR SL:", "atr_sl", 7.5, min_value=0.1, max_value=10.0, step=0.1, format="%.2f")
+RR = setting("R : R :", "rr", 6.0, min_value=0.1, max_value=10.0, step=0.1, format="%.2f")
 ALLOW_SELL = setting_bool("تفعيل صفقات SELL (بيع على المكشوف)", "allow_sell", False)
 TREND_FILTER = setting_bool("تفعيل فلتر الاتجاه (شراء فوق EMA فقط، وبيع تحتها)", "trend_filter", True)
 TREND_EMA = int(setting("طول EMA لفلتر الاتجاه:", "trend_ema", 200, min_value=5, max_value=1000, step=5))
 BE_ON = setting_bool("تفعيل Breakeven (نقل الوقف إلى سعر الدخول)", "be_on", True)
-BE_R = setting("تفعيل Breakeven عند ربح (R):", "be_r", 1.3, min_value=0.1, max_value=10.0, step=0.1, format="%.1f")
+BE_R = setting("تفعيل Breakeven عند ربح (R):", "be_r", 0.7, min_value=0.1, max_value=10.0, step=0.1, format="%.1f")
 BE_TRIGGER = BE_R if BE_ON else 0.0
 SIZE_NOTIONAL = setting_bool("المبلغ = رأس المال المستثمر في الصفقة (بدل المخاطرة عند الوقف)", "size_notional", True)
 TRADE_USD = float(setting("المبلغ لكل صفقة ($):", "trade_usd", 100.0, min_value=1.0, max_value=100000.0, step=10.0))
@@ -335,6 +333,11 @@ def compute(interval, mins, atr_sl, rr, allow_sell, trend_filter, trend_ema, be_
             errors.append((name, err))
         elif last_candle is None or t > last_candle:
             last_candle = t
+    if "Bitcoin" not in market:  # BTC مرجع لحالة السوق فقط (لا تُفتح عليه صفقات)
+        try:
+            market["Bitcoin"] = month_stats(load_symbol("BTCUSDT", interval, mins))
+        except Exception:  # noqa: BLE001
+            pass
     return by_strategy, errors, last_candle, market
 
 
