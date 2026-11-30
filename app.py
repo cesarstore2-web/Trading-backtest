@@ -1,4 +1,3 @@
-import heapq
 import os
 import tempfile
 from concurrent.futures import ThreadPoolExecutor
@@ -28,7 +27,7 @@ TIMEFRAMES = {
 PAIRS = {
     "Bitcoin": "BTCUSDT", "Ethereum": "ETHUSDT", "Solana": "SOLUSDT",
     "NEAR": "NEARUSDT", "Sui": "SUIUSDT", "Injective": "INJUSDT",
-    "Sei": "SEIUSDT", "Celestia": "TIAUSDT", "Render": "RENDERUSDT",
+    "Sei": "SEIUSDT", "Celestia": "TIAUSDT",
     "Arbitrum": "ARBUSDT", "Chainlink": "LINKUSDT", "Cardano": "ADAUSDT",
     "Hedera": "HBARUSDT",
 }
@@ -100,21 +99,16 @@ def setting_bool(label, key, default):
     return v
 
 
-ATR_SL = setting("ATR SL:", "atr_sl", 2.5, min_value=0.1, max_value=10.0, step=0.1, format="%.2f")
-RR = setting("R : R :", "rr", 3.1, min_value=0.1, max_value=10.0, step=0.1, format="%.2f")
+ATR_SL = setting("ATR SL:", "atr_sl", 2.8, min_value=0.1, max_value=10.0, step=0.1, format="%.2f")
+RR = setting("R : R :", "rr", 5.9, min_value=0.1, max_value=10.0, step=0.1, format="%.2f")
 ALLOW_SELL = setting_bool("تفعيل صفقات SELL (بيع على المكشوف)", "allow_sell", False)
 TREND_FILTER = setting_bool("تفعيل فلتر الاتجاه (شراء فوق EMA فقط، وبيع تحتها)", "trend_filter", True)
 TREND_EMA = int(setting("طول EMA لفلتر الاتجاه:", "trend_ema", 200, min_value=5, max_value=1000, step=5))
 BE_ON = setting_bool("تفعيل Breakeven (نقل الوقف إلى سعر الدخول)", "be_on", True)
-BE_R = setting("تفعيل Breakeven عند ربح (R):", "be_r", 1.5, min_value=0.1, max_value=10.0, step=0.1, format="%.1f")
+BE_R = setting("تفعيل Breakeven عند ربح (R):", "be_r", 1.3, min_value=0.1, max_value=10.0, step=0.1, format="%.1f")
 BE_TRIGGER = BE_R if BE_ON else 0.0
-BTC_ON = setting_bool("فلتر BTC: لا شراء إذا كان BTC تحت EMA (ولا بيع فوقه)", "btc_on", False)
-BTC_EMA = int(setting("طول EMA لفلتر BTC:", "btc_ema", 200, min_value=5, max_value=1000, step=5))
-MAX_OPEN = int(setting("سقف الصفقات المفتوحة معًا (0 = بلا سقف):", "max_open", 0, min_value=0, max_value=200, step=1))
-RSI_ON = setting_bool("فلتر RSI: شراء فقط عندما يكون RSI ضمن النطاق", "rsi_on", False)
-RSI_LEN = int(setting("طول RSI:", "rsi_len", 14, min_value=2, max_value=100, step=1))
-RSI_MIN = float(setting("RSI أدنى للشراء (زخم):", "rsi_min", 50.0, min_value=0.0, max_value=100.0, step=1.0))
-RSI_MAX = float(setting("RSI أقصى للشراء (تجنّب التشبع الشرائي):", "rsi_max", 75.0, min_value=0.0, max_value=100.0, step=1.0))
+ADX_ON = setting_bool("فلتر ADX: لا دخول إلا إذا كان الاتجاه قويًا (ADX ≥ الحد)", "adx_on", False)
+ADX_MIN = float(setting("حد ADX الأدنى:", "adx_min", 25.0, min_value=5.0, max_value=60.0, step=1.0))
 SIZE_NOTIONAL = setting_bool("المبلغ = رأس المال المستثمر في الصفقة (بدل المخاطرة عند الوقف)", "size_notional", True)
 TRADE_USD = float(setting("المبلغ لكل صفقة ($):", "trade_usd", 100.0, min_value=1.0, max_value=100000.0, step=10.0))
 
@@ -189,11 +183,20 @@ def ema(s, n):
     return s.ewm(span=n, adjust=False).mean()
 
 
-def rsi(s, n=14):
-    d = s.diff()
-    up = d.clip(lower=0).ewm(alpha=1 / n, adjust=False).mean()
-    dn = (-d.clip(upper=0)).ewm(alpha=1 / n, adjust=False).mean()
-    return 100 - 100 / (1 + up / dn.replace(0, np.nan))
+def adx(df, n=14):
+    """ADX (Wilder): قوة الاتجاه بغضّ النظر عن اتجاهه. أقل من 20 = سوق عرضي غالبًا."""
+    h, l, c = df["high"], df["low"], df["close"]
+    up, dn = h.diff(), -l.diff()
+    plus = pd.Series(np.where((up > dn) & (up > 0), up, 0.0), index=df.index)
+    minus = pd.Series(np.where((dn > up) & (dn > 0), dn, 0.0), index=df.index)
+    pc = c.shift(1)
+    tr = pd.concat([h - l, (h - pc).abs(), (l - pc).abs()], axis=1).max(axis=1)
+    a = 1 / n
+    atr = tr.ewm(alpha=a, adjust=False).mean()
+    pdi = 100 * plus.ewm(alpha=a, adjust=False).mean() / atr
+    mdi = 100 * minus.ewm(alpha=a, adjust=False).mean() / atr
+    dx = 100 * (pdi - mdi).abs() / (pdi + mdi).replace(0, np.nan)
+    return dx.ewm(alpha=a, adjust=False).mean()
 
 
 def atr_sma(df, n):
@@ -259,7 +262,7 @@ def resolve(lo, hi, buy, e, sl, tp, trig, risk_usd, rr):
     return None
 
 
-def simulate(df, sigs, atr, sl_mult, rr, risk_usd, allow_sell, name, trend=None, be_r=0.0, gate=None, rsi_arr=None):
+def simulate(df, sigs, atr, sl_mult, rr, risk_usd, allow_sell, name, trend=None, be_r=0.0, adx_arr=None):
     """مخاطرة ثابتة risk_usd لكل صفقة.
     be_r > 0: عند بلوغ السعر ربح be_r×R يُنقل الوقف إلى سعر الدخول (من الشمعة التالية)،
     فإن عاد السعر إليه تُغلق الصفقة بالتعادل (BE) بربح 0."""
@@ -308,8 +311,7 @@ def simulate(df, sigs, atr, sl_mult, rr, risk_usd, allow_sell, name, trend=None,
         out.append({"name": name, "side": s["side"], "time": s["time"], "entry": e,
                     "sl": sl, "tp": tp, "status": status, "exit": exit_time,
                     "pnl": pnl, "fresh": i == n - 1,
-                    "btc_ok": True if gate is None else bool(gate[i]),
-                    "rsi": float("nan") if rsi_arr is None else float(rsi_arr[i])})
+                    "adx": float("nan") if adx_arr is None else float(adx_arr[i])})
     return out
 
 
@@ -325,29 +327,18 @@ def month_stats(df):
 
 
 @st.cache_data(ttl=600, show_spinner=False)
-def compute(interval, mins, atr_sl, rr, allow_sell, trend_filter, trend_ema, be_r, btc_ema, rsi_len):
+def compute(interval, mins, atr_sl, rr, allow_sell, trend_filter, trend_ema, be_r):
     """يحسب كل الاستراتيجيات لكل العملات بالتوازي. النتيجة تُخزَّن 10 دقائق."""
-    btc_times = btc_ok = None
-    try:  # بوابة BTC: هل BTC فوق EMA عند كل شمعة؟ (تُسجَّل على كل صفقة ويُطبَّق الفلتر لاحقًا)
-        btc = load_symbol("BTCUSDT", interval, mins)
-        btc_times = btc["time"].values
-        btc_ok = (btc["close"] > ema(btc["close"], btc_ema)).values
-    except Exception:  # noqa: BLE001
-        pass
-
     def work(item):
         name, sym = item
         try:
             df = load_symbol(sym, interval, mins)
-            gate = None
-            if btc_ok is not None:
-                idx = np.searchsorted(btc_times, df["time"].values, side="right") - 1
-                gate = np.where(idx >= 0, btc_ok[np.clip(idx, 0, len(btc_ok) - 1)], False)
             atr = atr_sma(df, ATR_LEN)
+            adx_v = adx(df).values
             trend = ema(df["close"], trend_ema) if trend_filter else None
             res = {}
             for sname, (fn, _) in STRATEGIES.items():
-                res[sname] = simulate(df, fn(df), atr, atr_sl, rr, RISK_USD, allow_sell, name, trend, be_r, gate, rsi(df["close"], rsi_len).values)
+                res[sname] = simulate(df, fn(df), atr, atr_sl, rr, RISK_USD, allow_sell, name, trend, be_r, adx_v)
             return name, res, df["time"].iloc[-1], None, month_stats(df)
         except Exception as e:  # noqa: BLE001
             return name, {}, None, str(e)[:120], {}
@@ -576,39 +567,9 @@ def render_diagnosis(T, now, mins, rr, monthly, market):
             st.markdown("".join(f"- {c}\n" for c in causes))
 
 
-FAR = pd.Timestamp("2200-01-01", tz="UTC")
-
-
-def apply_btc(trades):
-    """شراء فقط عندما BTC فوق EMA، وبيع فقط عندما يكون تحتها."""
-    return [t for t in trades if (t["btc_ok"] if t["side"] == "BUY" else not t["btc_ok"])]
-
-
-def apply_rsi(trades, lo, hi):
-    """شراء فقط إذا lo ≤ RSI ≤ hi عند الدخول، وبيع إذا 100-hi ≤ RSI ≤ 100-lo."""
-    out = []
-    for t in trades:
-        r = t["rsi"]
-        if not np.isfinite(r):
-            continue
-        if (t["side"] == "BUY" and lo <= r <= hi) or (t["side"] == "SELL" and 100 - hi <= r <= 100 - lo):
-            out.append(t)
-    return out
-
-
-def apply_cap(trades, cap, step):
-    """سقف على عدد الصفقات المفتوحة معًا (على كل العملات). الصفقات الزائدة تُتجاهل."""
-    if cap <= 0:
-        return list(trades)
-    heap, out = [], []
-    for t in sorted(trades, key=lambda x: (x["time"], x["name"])):
-        start = t["time"] + step
-        while heap and heap[0] <= start:
-            heapq.heappop(heap)
-        if len(heap) < cap:
-            heapq.heappush(heap, t["exit"] + step if t["exit"] is not None else FAR)
-            out.append(t)
-    return out
+def apply_adx(trades, lo):
+    """يُبقي الصفقات التي كان ADX عند دخولها ≥ lo."""
+    return [t for t in trades if np.isfinite(t["adx"]) and t["adx"] >= lo]
 
 
 def halves(trades, now):
@@ -628,15 +589,9 @@ def halves(trades, now):
     return r
 
 
-def render_compare(raw, now, mins, cap_n):
-    st.markdown("## ⚖️ مقارنة الفلاتر: قبل وبعد (نصفا السنة)")
-    step = pd.Timedelta(minutes=mins)
-    variants = [("بدون فلاتر", raw),
-                ("فلتر BTC", apply_btc(raw)),
-                (f"فلتر RSI ({RSI_MIN:.0f}–{RSI_MAX:.0f})", apply_rsi(raw, RSI_MIN, RSI_MAX)),
-                (f"سقف {cap_n} صفقات", apply_cap(raw, cap_n, step)),
-                (f"الكل: BTC + RSI + سقف {cap_n}",
-                 apply_cap(apply_rsi(apply_btc(raw), RSI_MIN, RSI_MAX), cap_n, step))]
+def render_compare(raw, now, mins):
+    st.markdown("## ⚖️ مقارنة فلتر ADX: قبل وبعد (نصفا السنة)")
+    variants = [("بدون فلتر", raw)] + [(f"ADX ≥ {v}", apply_adx(raw, v)) for v in (20, 25, 30)]
     base = halves(raw, now)
     rows = ""
     for i, (label, tr) in enumerate(variants):
@@ -706,9 +661,7 @@ def render(interval, strategy, by_strategy, errors, last_candle, market):
     step = pd.Timedelta(minutes=mins)
 
     def filtered(tr):
-        tr = apply_btc(tr) if BTC_ON else tr
-        tr = apply_rsi(tr, RSI_MIN, RSI_MAX) if RSI_ON else tr
-        return apply_cap(tr, MAX_OPEN, step) if MAX_OPEN > 0 else tr
+        return apply_adx(tr, ADX_MIN) if ADX_ON else tr
 
     raw_base = by_strategy[strategy]
     raw = scale_trades(raw_base, SIZE_NOTIONAL, TRADE_USD)
@@ -787,7 +740,7 @@ def render(interval, strategy, by_strategy, errors, last_candle, market):
             st.dataframe(o, use_container_width=True, hide_index=True)
 
     render_sizing(filtered(raw_base), now, mins)
-    render_compare(raw, now, mins, MAX_OPEN if MAX_OPEN > 0 else 5)
+    render_compare(raw, now, mins)
     render_analysis(T, now, RR)
     render_diagnosis(T, now, TIMEFRAMES[interval][1], RR, monthly, market)
 
@@ -799,6 +752,6 @@ st.caption(STRATEGIES[strategy][1] + " — ممنوع الدخول يومي ال
 
 with st.spinner("جاري جلب البيانات... (أول تشغيل قد يستغرق دقيقة، وبعدها يصبح سريعًا)"):
     by_strategy, errors, last_candle, market = compute(
-        tf, TIMEFRAMES[tf][1], ATR_SL, RR, ALLOW_SELL, TREND_FILTER, TREND_EMA, BE_TRIGGER, BTC_EMA, RSI_LEN)
+        tf, TIMEFRAMES[tf][1], ATR_SL, RR, ALLOW_SELL, TREND_FILTER, TREND_EMA, BE_TRIGGER)
 
 render(tf, strategy, by_strategy, errors, last_candle, market)
