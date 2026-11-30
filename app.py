@@ -104,8 +104,13 @@ TREND_EMA = int(setting("طول EMA لفلتر الاتجاه:", "trend_ema", 20
 BE_ON = setting_bool("تفعيل Breakeven (نقل الوقف إلى سعر الدخول)", "be_on", True)
 BE_R = setting("تفعيل Breakeven عند ربح (R):", "be_r", 2.4, min_value=0.1, max_value=10.0, step=0.1, format="%.1f")
 BE_TRIGGER = BE_R if BE_ON else 0.0
-AI_ON = setting_bool("فلتر الذكاء الاصطناعي: استبعاد الصفقات الأضعف بنموذج تعلّم آلي", "ai_on", False)
-AI_KEEP = int(setting("نسبة أفضل الصفقات المحتفظ بها (%):", "ai_keep", 50, min_value=10, max_value=100, step=5))
+ST_ON = setting_bool("فلتر Supertrend: شراء فقط إذا كان Supertrend صاعدًا", "st_on", False)
+ST_LEN = int(setting("طول ATR لـ Supertrend:", "st_len", 10, min_value=2, max_value=100, step=1))
+ST_MULT = float(setting("معامل Supertrend:", "st_mult", 3.0, min_value=0.5, max_value=10.0, step=0.1, format="%.1f"))
+HT_ON = setting_bool("فلتر HalfTrend: شراء فقط إذا كان HalfTrend صاعدًا", "ht_on", False)
+HT_AMP = int(setting("Amplitude لـ HalfTrend:", "ht_amp", 2, min_value=1, max_value=50, step=1))
+FR_ON = setting_bool("فلتر Fractal: شراء فقط في هيكل قيعان أعلى فوق آخر فراكتل", "fr_on", False)
+FR_LEN = int(setting("طول Fractal (شموع على كل جانب):", "fr_len", 2, min_value=1, max_value=10, step=1))
 SIZE_NOTIONAL = setting_bool("المبلغ = رأس المال المستثمر في الصفقة (بدل المخاطرة عند الوقف)", "size_notional", True)
 TRADE_USD = float(setting("المبلغ لكل صفقة ($):", "trade_usd", 100.0, min_value=1.0, max_value=100000.0, step=10.0))
 
@@ -180,26 +185,64 @@ def ema(s, n):
     return s.ewm(span=n, adjust=False).mean()
 
 
-def rsi(s, n=14):
-    d = s.diff()
-    up = d.clip(lower=0).ewm(alpha=1 / n, adjust=False).mean()
-    dn = (-d.clip(upper=0)).ewm(alpha=1 / n, adjust=False).mean()
-    return 100 - 100 / (1 + up / dn.replace(0, np.nan))
+def supertrend_dir(df, n=10, mult=3.0):
+    """اتجاه Supertrend: +1 صاعد، -1 هابط."""
+    atr = atr_sma(df, n).values
+    hl2 = ((df["high"] + df["low"]) / 2).values
+    c = df["close"].values
+    ub, lb = hl2 + mult * atr, hl2 - mult * atr
+    fub, flb, d = ub.copy(), lb.copy(), np.ones(len(c))
+    for i in range(1, len(c)):
+        fub[i] = ub[i] if (ub[i] < fub[i - 1] or c[i - 1] > fub[i - 1]) else fub[i - 1]
+        flb[i] = lb[i] if (lb[i] > flb[i - 1] or c[i - 1] < flb[i - 1]) else flb[i - 1]
+        if d[i - 1] == 1 and c[i] < flb[i]:
+            d[i] = -1
+        elif d[i - 1] == -1 and c[i] > fub[i]:
+            d[i] = 1
+        else:
+            d[i] = d[i - 1]
+    return d
 
 
-def adx(df, n=14):
-    h, l, c = df["high"], df["low"], df["close"]
-    up, dn = h.diff(), -l.diff()
-    plus = pd.Series(np.where((up > dn) & (up > 0), up, 0.0), index=df.index)
-    minus = pd.Series(np.where((dn > up) & (dn > 0), dn, 0.0), index=df.index)
-    pc = c.shift(1)
-    tr = pd.concat([h - l, (h - pc).abs(), (l - pc).abs()], axis=1).max(axis=1)
-    a = 1 / n
-    atr = tr.ewm(alpha=a, adjust=False).mean()
-    pdi = 100 * plus.ewm(alpha=a, adjust=False).mean() / atr
-    mdi = 100 * minus.ewm(alpha=a, adjust=False).mean() / atr
-    dx = 100 * (pdi - mdi).abs() / (pdi + mdi).replace(0, np.nan)
-    return dx.ewm(alpha=a, adjust=False).mean()
+def halftrend_dir(df, amp=2):
+    """HalfTrend (everget): 0 = صاعد، 1 = هابط."""
+    h, l, c = df["high"].values, df["low"].values, df["close"].values
+    hp = df["high"].rolling(amp).max().values
+    lp = df["low"].rolling(amp).min().values
+    hma = df["high"].rolling(amp).mean().values
+    lma = df["low"].rolling(amp).mean().values
+    n = len(c)
+    trend, cur, nxt = np.zeros(n, int), 0, 0
+    max_low = l[0]
+    min_high = h[0]
+    for i in range(amp, n):
+        pl, ph = l[i - 1], h[i - 1]
+        if nxt == 1:
+            max_low = max(lp[i], max_low)
+            if hma[i] < max_low and c[i] < pl:
+                cur, nxt, min_high = 1, 0, hp[i]
+        else:
+            min_high = min(hp[i], min_high)
+            if lma[i] > min_high and c[i] > ph:
+                cur, nxt, max_low = 0, 1, lp[i]
+        trend[i] = cur
+    return trend
+
+
+def fractal_bull(df, k=2):
+    """هيكل صاعد: آخر قاع فراكتل مؤكد أعلى من الذي قبله، والإغلاق فوق آخر قاع فراكتل.
+    الفراكتل يُؤكَّد بعد k شموع من تكوّنه (بدون إعادة رسم)."""
+    l, c = df["low"], df["close"].values
+    n = len(c)
+    is_low = (l == l.rolling(2 * k + 1, center=True).min()).fillna(False).values
+    last, prev = np.full(n, np.nan), np.full(n, np.nan)
+    cur_last = cur_prev = np.nan
+    conf = {int(p) + k: l.values[p] for p in np.flatnonzero(is_low) if p + k < n}
+    for i in range(n):
+        if i in conf:
+            cur_prev, cur_last = cur_last, conf[i]
+        last[i], prev[i] = cur_last, cur_prev
+    return (last > prev) & (c > last)
 
 
 def atr_sma(df, n):
@@ -238,92 +281,6 @@ STRATEGIES = {
 }
 
 
-# ───────────────────── الذكاء الاصطناعي (تعلّم آلي) ─────────────────────
-def build_features(df, atr, trend_ema):
-    """ميزات تُحسب من الشموع حتى لحظة الدخول فقط (بدون نظر للمستقبل)."""
-    c, h, l = df["close"], df["high"], df["low"]
-    a = atr.replace(0, np.nan)
-    hh = h.rolling(20).max().shift(1)
-    path = c.diff().abs().rolling(100).sum().replace(0, np.nan)
-    f = pd.DataFrame({
-        "atr_pct": a / c,                                   # التذبذب
-        "ext": (c - ema(c, trend_ema)) / a,                 # البعد عن EMA الاتجاه
-        "brk": (c - hh) / a,                                # قوة الاختراق
-        "rsi": rsi(c),
-        "adx": adx(df),                                     # قوة الاتجاه
-        "er": (c - c.shift(100)).abs() / path,              # نظافة الاتجاه (100 شمعة)
-        "mom": (c / c.shift(24) - 1) / (a / c),             # الزخم
-        "bar": (h - l) / a,                                 # حجم شمعة الاختراق
-    })
-    return f.values
-
-
-def fit_logit(X, y, l2=3.0, iters=25):
-    """انحدار لوجستي (Newton) بتنظيم L2، بدون مكتبات خارجية."""
-    n, k = X.shape
-    Xb = np.c_[np.ones(n), X]
-    w = np.zeros(k + 1)
-    reg = np.r_[0.0, np.full(k, l2)]
-    for _ in range(iters):
-        p = 1 / (1 + np.exp(-np.clip(Xb @ w, -30, 30)))
-        g = Xb.T @ (p - y) + reg * w
-        H = (Xb.T * (p * (1 - p))) @ Xb + np.diag(reg) + 1e-6 * np.eye(k + 1)
-        w -= np.linalg.solve(H, g)
-    return w
-
-
-def predict_logit(w, X):
-    return 1 / (1 + np.exp(-np.clip(np.c_[np.ones(len(X)), X] @ w, -30, 30)))
-
-
-def auc_score(scores, labels):
-    y = np.asarray(labels, bool)
-    n1, n0 = int(y.sum()), int((~y).sum())
-    if n1 == 0 or n0 == 0:
-        return float("nan")
-    r = pd.Series(scores).rank().values
-    return float((r[y].sum() - n1 * (n1 + 1) / 2) / (n1 * n0))
-
-
-def ai_walk_forward(trades, min_train=100, l2=10.0, horizon_days=10):
-    """تدريب متدرّج (Walk-forward): كل أسبوع يُعاد تدريب النموذج على صفقات دخلت قبل بداية الأسبوع
-    بـ horizon_days يومًا على الأقل، وتُعتبر ناجحة فقط إذا أُغلقت بهدف قبل بداية الأسبوع.
-    (هذا يتفادى تحيّز الصفقات الطويلة التي لم تُحسم بعد.) ثم يقيّم صفقات الأسبوع نفسه.
-    ai_p = احتمال النجاح، ai_pct = ترتيب الصفقة (0–100) بين تقييمات بيانات التدريب."""
-    for t in trades:
-        t["ai_p"] = t["ai_pct"] = None
-    ok = [t for t in trades if t.get("x") is not None]
-    if len(ok) < min_train:
-        return
-    ok.sort(key=lambda t: t["time"])
-    start, block, hz = ok[0]["time"].normalize(), pd.Timedelta(days=7), pd.Timedelta(days=horizon_days)
-    groups = {}
-    for t in ok:
-        groups.setdefault(int((t["time"] - start) / block), []).append(t)
-    ent = np.array([t["time"].value for t in ok])
-    ext = np.array([t["exit"].value if t["exit"] is not None else np.iinfo(np.int64).max for t in ok])
-    is_tp = np.array([t["status"] == "TP" for t in ok])
-    X_all = np.array([t["x"] for t in ok], float)
-    for g in sorted(groups):
-        b0 = (start + g * block).value
-        m = int(np.searchsorted(ent, b0 - hz.value, side="right"))   # دخلت قبل بداية الأسبوع بـ hz
-        Xt = X_all[:m]
-        yt = (is_tp[:m] & (ext[:m] < b0)).astype(float)               # نجاح معروف قبل بداية الأسبوع
-        good = np.isfinite(Xt).all(axis=1)
-        Xt, yt = Xt[good], yt[good]
-        if len(yt) < min_train or yt.sum() < 8:
-            continue
-        mu, sd = Xt.mean(0), Xt.std(0)
-        sd[sd == 0] = 1.0
-        Z = np.clip((Xt - mu) / sd, -5, 5)
-        w = fit_logit(Z, yt, l2)
-        tr_scores = np.sort(predict_logit(w, Z))
-        G = np.clip(np.nan_to_num((np.array([t["x"] for t in groups[g]], float) - mu) / sd), -5, 5)
-        for t, p in zip(groups[g], predict_logit(w, G)):
-            t["ai_p"] = float(p)
-            t["ai_pct"] = float(np.searchsorted(tr_scores, p) / len(tr_scores) * 100)
-
-
 # ───────────────────── المحاكاة ─────────────────────
 def _first(arr):
     return int(arr[0]) if arr.size else None
@@ -351,7 +308,7 @@ def resolve(lo, hi, buy, e, sl, tp, trig, risk_usd, rr):
     return None
 
 
-def simulate(df, sigs, atr, sl_mult, rr, risk_usd, allow_sell, name, trend=None, be_r=0.0, feats=None):
+def simulate(df, sigs, atr, sl_mult, rr, risk_usd, allow_sell, name, trend=None, be_r=0.0, flags=None):
     """مخاطرة ثابتة risk_usd لكل صفقة.
     be_r > 0: عند بلوغ السعر ربح be_r×R يُنقل الوقف إلى سعر الدخول (من الشمعة التالية)،
     فإن عاد السعر إليه تُغلق الصفقة بالتعادل (BE) بربح 0."""
@@ -400,7 +357,9 @@ def simulate(df, sigs, atr, sl_mult, rr, risk_usd, allow_sell, name, trend=None,
         out.append({"name": name, "side": s["side"], "time": s["time"], "entry": e,
                     "sl": sl, "tp": tp, "status": status, "exit": exit_time,
                     "pnl": pnl, "fresh": i == n - 1,
-                    "x": None if feats is None else [float(v) for v in feats[i]]})
+                    "st_up": True if flags is None else bool(flags["st"][i]),
+                    "ht_up": True if flags is None else bool(flags["ht"][i]),
+                    "fr_up": True if flags is None else bool(flags["fr"][i])})
     return out
 
 
@@ -416,7 +375,7 @@ def month_stats(df):
 
 
 @st.cache_data(ttl=600, show_spinner=False)
-def compute(interval, mins, atr_sl, rr, allow_sell, trend_filter, trend_ema, be_r):
+def compute(interval, mins, atr_sl, rr, allow_sell, trend_filter, trend_ema, be_r, st_len, st_mult, ht_amp, fr_len):
     """يحسب كل الاستراتيجيات لكل العملات بالتوازي. النتيجة تُخزَّن 10 دقائق."""
     def work(item):
         name, sym = item
@@ -424,10 +383,12 @@ def compute(interval, mins, atr_sl, rr, allow_sell, trend_filter, trend_ema, be_
             df = load_symbol(sym, interval, mins)
             atr = atr_sma(df, ATR_LEN)
             trend = ema(df["close"], trend_ema) if trend_filter else None
-            feats = build_features(df, atr, trend_ema)
+            flags = {"st": supertrend_dir(df, st_len, st_mult) == 1,
+                     "ht": halftrend_dir(df, ht_amp) == 0,
+                     "fr": fractal_bull(df, fr_len)}
             res = {}
             for sname, (fn, _) in STRATEGIES.items():
-                res[sname] = simulate(df, fn(df), atr, atr_sl, rr, RISK_USD, allow_sell, name, trend, be_r, feats)
+                res[sname] = simulate(df, fn(df), atr, atr_sl, rr, RISK_USD, allow_sell, name, trend, be_r, flags)
             return name, res, df["time"].iloc[-1], None, month_stats(df)
         except Exception as e:  # noqa: BLE001
             return name, {}, None, str(e)[:120], {}
@@ -445,8 +406,6 @@ def compute(interval, mins, atr_sl, rr, allow_sell, trend_filter, trend_ema, be_
             errors.append((name, err))
         elif last_candle is None or t > last_candle:
             last_candle = t
-    for k in by_strategy:
-        ai_walk_forward(by_strategy[k])
     if "Bitcoin" not in market:  # BTC مرجع لحالة السوق فقط (لا تُفتح عليه صفقات)
         try:
             market["Bitcoin"] = month_stats(load_symbol("BTCUSDT", interval, mins))
@@ -703,6 +662,45 @@ def render_sizing(base_trades, now, mins):
                "للصفقات المغلقة بعد الفلاتر الحالية.")
 
 
+def apply_dir(trades, st_on, ht_on, fr_on):
+    """شراء فقط إذا كانت المؤشرات المفعّلة صاعدة، وبيع فقط إذا كانت كلها هابطة."""
+    out = []
+    for t in trades:
+        flags = [t[k] for k, on in (("st_up", st_on), ("ht_up", ht_on), ("fr_up", fr_on)) if on]
+        if not flags or (t["side"] == "BUY" and all(flags)) or (t["side"] == "SELL" and not any(flags)):
+            out.append(t)
+    return out
+
+
+def render_filters(raw, now):
+    st.markdown("## ⚖️ مقارنة الفلاتر: Supertrend / HalfTrend / Fractal")
+    variants = [("بدون فلتر", raw),
+                ("Supertrend", apply_dir(raw, True, False, False)),
+                ("HalfTrend", apply_dir(raw, False, True, False)),
+                ("Fractal", apply_dir(raw, False, False, True)),
+                ("الثلاثة معًا", apply_dir(raw, True, True, True))]
+    base = halves(raw, now)
+    rows = ""
+    for i, (label, tr) in enumerate(variants):
+        h = halves(tr, now)
+        wr = h["w"] / (h["w"] + h["l"]) * 100 if (h["w"] + h["l"]) else 0.0
+        badge = ""
+        if i:
+            checks = []
+            if base["n1"]:
+                checks.append(h["h1"] > base["h1"])
+            if base["n2"]:
+                checks.append(h["h2"] > base["h2"])
+            badge = ("✅ تحسّن في النصفين" if checks and all(checks) else
+                     "❌ لم يتحسّن" if not any(checks) else "⚠️ تحسّن في نصف واحد")
+        rows += (f'<div class="mrow"><span><b>{label}</b> {badge}<br>'
+                 f'<small>{h["n"]} صفقة — نجاح {wr:.1f}% — يناير–يونيو {money(h["h1"])} / '
+                 f'يوليو–ديسمبر {money(h["h2"])}</small></span>'
+                 f'<b class="{cls(h["h1"] + h["h2"])}">{money(h["h1"] + h["h2"])}</b></div>')
+    st.markdown(rows, unsafe_allow_html=True)
+    st.caption("اعتمد فلترًا فقط إذا ظهرت ✅ في النصفين معًا. الفلاتر تقلّل عدد الصفقات، فقد تحذف الرابحة مع الخاسرة.")
+
+
 def halves(trades, now):
     """نتائج نصفي السنة (يناير–يونيو / يوليو–ديسمبر) للصفقات المغلقة."""
     T = pd.DataFrame(trades)
@@ -720,47 +718,6 @@ def halves(trades, now):
     return r
 
 
-def render_ai(raw, now):
-    st.markdown("## 🤖 فلتر الذكاء الاصطناعي")
-    sc = [t for t in raw if t.get("ai_pct") is not None]
-    done = [t for t in sc if t["status"] != "OPEN"]
-    if len(done) < 50:
-        st.markdown('<div class="info">النموذج ما زال يجمع صفقات للتدريب (يحتاج 100 صفقة مغلقة على الأقل).</div>',
-                    unsafe_allow_html=True)
-        return
-    auc = auc_score([t["ai_p"] for t in done], [t["status"] == "TP" for t in done])
-    verdict_txt = ("✅ قدرة تنبؤية ملحوظة" if auc >= 0.6 else
-                   "⚠️ قدرة ضعيفة" if auc >= 0.55 else "❌ لا قدرة تنبؤية واضحة (قريب من العشوائي)")
-    st.markdown(f'<div class="mrow"><span>جودة النموذج خارج العينة (AUC)<br><small>{len(done)} صفقة مُقيَّمة — '
-                f'0.5 = عشوائي، فوق 0.6 = جيد</small></span><b>{auc:.3f} {verdict_txt}</b></div>',
-                unsafe_allow_html=True)
-
-    base = halves(sc, now)
-    rows = ""
-    for i, (label, tr) in enumerate([("بدون فلتر (نفس الصفقات)", sc)] +
-                                    [(f"AI: أفضل {k}%", [t for t in sc if t["ai_pct"] >= 100 - k]) for k in (70, 50, 30)]):
-        h = halves(tr, now)
-        wr = h["w"] / (h["w"] + h["l"]) * 100 if (h["w"] + h["l"]) else 0.0
-        badge = ""
-        if i:
-            checks = []
-            if base["n1"]:
-                checks.append(h["h1"] > base["h1"])
-            if base["n2"]:
-                checks.append(h["h2"] > base["h2"])
-            badge = ("✅ تحسّن في النصفين" if checks and all(checks) else
-                     "❌ لم يتحسّن" if not any(checks) else "⚠️ تحسّن في نصف واحد")
-        rows += (f'<div class="mrow"><span><b>{label}</b> {badge}<br>'
-                 f'<small>{h["n"]} صفقة — نجاح {wr:.1f}% — يناير–يونيو {money(h["h1"])} / '
-                 f'يوليو–ديسمبر {money(h["h2"])}</small></span>'
-                 f'<b class="{cls(h["h1"] + h["h2"])}">{money(h["h1"] + h["h2"])}</b></div>')
-    st.markdown(rows, unsafe_allow_html=True)
-    st.caption("النموذج: انحدار لوجستي يُعاد تدريبه كل أسبوع على الصفقات المغلقة سابقًا فقط (بدون تسرّب للمستقبل). "
-               "الميزات: التذبذب، البعد عن EMA، قوة الاختراق، RSI، ADX، نظافة الاتجاه، الزخم، حجم الشمعة. "
-               "اعتمده فقط إذا كان AUC > 0.55 وظهرت ✅ في النصفين. المقارنة على الصفقات المُقيَّمة فقط، "
-               "وهي مدّة أقصر من السنة كاملة.")
-
-
 def render(interval, strategy, by_strategy, errors, last_candle, market):
     now = datetime.now(timezone.utc)
     mins = TIMEFRAMES[interval][1]
@@ -769,8 +726,7 @@ def render(interval, strategy, by_strategy, errors, last_candle, market):
     raw_base = by_strategy[strategy]
     raw = scale_trades(raw_base, SIZE_NOTIONAL, TRADE_USD)
     trades = raw
-    if AI_ON:  # صفقات بلا تقييم (فترة التدريب الأولى) تبقى كما هي
-        trades = [t for t in raw if t["ai_pct"] is None or t["ai_pct"] >= 100 - AI_KEEP]
+    trades = apply_dir(trades, ST_ON, HT_ON, FR_ON)
     S = summarize(trades, now)
     size_txt = (f"رأس مال ${TRADE_USD:,.0f} لكل صفقة" if SIZE_NOTIONAL
                 else f"مخاطرة ${TRADE_USD:,.0f} لكل صفقة")
@@ -845,7 +801,7 @@ def render(interval, strategy, by_strategy, errors, last_candle, market):
             st.dataframe(o, use_container_width=True, hide_index=True)
 
     render_sizing(raw_base, now, mins)
-    render_ai(raw, now)
+    render_filters(raw, now)
     render_analysis(T, now, RR)
     render_diagnosis(T, now, TIMEFRAMES[interval][1], RR, monthly, market)
 
@@ -857,6 +813,6 @@ st.caption(STRATEGIES[strategy][1] + " — ممنوع الدخول يومي ال
 
 with st.spinner("جاري جلب البيانات... (أول تشغيل قد يستغرق دقيقة، وبعدها يصبح سريعًا)"):
     by_strategy, errors, last_candle, market = compute(
-        tf, TIMEFRAMES[tf][1], ATR_SL, RR, ALLOW_SELL, TREND_FILTER, TREND_EMA, BE_TRIGGER)
+        tf, TIMEFRAMES[tf][1], ATR_SL, RR, ALLOW_SELL, TREND_FILTER, TREND_EMA, BE_TRIGGER, ST_LEN, ST_MULT, HT_AMP, FR_LEN)
 
 render(tf, strategy, by_strategy, errors, last_candle, market)
