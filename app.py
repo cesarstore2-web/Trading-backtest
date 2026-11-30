@@ -15,6 +15,7 @@ ATR_LEN = 14       # ATR بمتوسط بسيط (SMA)
 RISK_USD = 100.0   # مخاطرة ثابتة لكل صفقة: الخسارة = -100$ والربح = 100$ × R:R
 BLOCKED_WEEKDAYS = {0, 5}  # منع الدخول يوم الاثنين (0) والسبت (5) بتوقيت UTC
 ONE_TRADE_PER_COIN = False  # False = دخول كل الإشارات حتى لو كانت صفقة سابقة مفتوحة
+GAP_ATR = 0.2      # الفجوة الواضحة بين EMA 9 و VWAP = 0.2 × ATR على الأقل
 
 _NOW = datetime.now(timezone.utc)
 HISTORY_DAYS = (_NOW - datetime(_NOW.year, 1, 1, tzinfo=timezone.utc)).days + 16  # من 1 يناير + إحماء
@@ -133,8 +134,8 @@ COLS = ["ot", "open", "high", "low", "close", "vol", "ct", "qv", "n", "tb", "tq"
 
 
 def _rows_to_df(rows):
-    df = pd.DataFrame(rows, columns=COLS)[["ot", "open", "high", "low", "close", "ct"]]
-    for c in ["open", "high", "low", "close"]:
+    df = pd.DataFrame(rows, columns=COLS)[["ot", "open", "high", "low", "close", "vol", "ct"]]
+    for c in ["open", "high", "low", "close", "vol"]:
         df[c] = df[c].astype(float)
     return df
 
@@ -142,7 +143,7 @@ def _rows_to_df(rows):
 def load_symbol(symbol, interval, mins):
     """يحمّل الشموع من 1 يناير. يحفظها على القرص ويجلب فقط الجديد في المرات التالية."""
     os.makedirs(CACHE_DIR, exist_ok=True)
-    path = os.path.join(CACHE_DIR, f"{symbol}_{interval}_{_NOW.year}.pkl")
+    path = os.path.join(CACHE_DIR, f"{symbol}_{interval}_{_NOW.year}_v2.pkl")  # v2: يتضمن الحجم (vol)
     start_ms = int(datetime(_NOW.year, 1, 1, tzinfo=timezone.utc).timestamp() * 1000) - 16 * 86400000
     old = None
     try:
@@ -177,12 +178,21 @@ def load_symbol(symbol, interval, mins):
         pass
     df = df.copy()
     df["time"] = pd.to_datetime(df["ot"], unit="ms", utc=True)
-    return df[["time", "open", "high", "low", "close"]]
+    return df[["time", "open", "high", "low", "close", "vol"]]
 
 
 # ───────────────────── مؤشرات مساعدة ─────────────────────
 def ema(s, n):
     return s.ewm(span=n, adjust=False).mean()
+
+
+def vwap_daily(df):
+    """VWAP يُعاد ضبطه كل يوم (UTC)، بالسعر النموذجي (H+L+C)/3."""
+    tp = (df["high"] + df["low"] + df["close"]) / 3
+    day = df["time"].dt.date
+    pv = (tp * df["vol"]).groupby(day).cumsum()
+    v = df["vol"].groupby(day).cumsum()
+    return pv / v.replace(0, np.nan)
 
 
 def supertrend_dir(df, n=10, mult=3.0):
@@ -266,18 +276,32 @@ def to_signals(df, buy, sell):
 
 
 # ───────────────────── الاستراتيجيات (كل واحدة مستقلة) ─────────────────────
-def strat_donchian(df, n=20):
-    c = df["close"]
-    hh = df["high"].rolling(n).max().shift(1)
-    ll = df["low"].rolling(n).min().shift(1)
-    buy = (c > hh) & (c.shift(1) <= hh.shift(1))
-    sell = (c < ll) & (c.shift(1) >= ll.shift(1))
+def strat_ema_vwap(df, n=9):
+    """EMA 9 × VWAP Crossover:
+    1) EMA 9 تقطع VWAP من الأسفل.  2) تبقى فوقه بفجوة واضحة.
+    3) شمعة الكروس مغلقة فوق الخطين.  4) الدخول عندما تكسر الشمعة التالية قمة شمعة الكروس.
+    (SELL = العكس تمامًا.) الدخول عند إغلاق شمعة الكسر."""
+    c, h, l = df["close"], df["high"], df["low"]
+    e, vw, atr = ema(c, n), vwap_daily(df), atr_sma(df, ATR_LEN)
+    up = e > vw
+    cross_up = up & ~up.shift(1, fill_value=True)     # قطع من الأسفل
+    cross_dn = ~up & up.shift(1, fill_value=False)    # قطع من الأعلى
+    gap_ok = (e - vw).abs() >= GAP_ATR * atr
+
+    # شمعة الكروس (الشمعة السابقة): الإغلاق فوق/تحت الخطين
+    cc_buy = (cross_up & (c > e) & (c > vw)).shift(1, fill_value=False)
+    cc_sell = (cross_dn & (c < e) & (c < vw)).shift(1, fill_value=False)
+
+    # الشمعة الحالية تكسر قمة/قاع شمعة الكروس مع بقاء الشروط
+    buy = cc_buy & (h > h.shift(1)) & up & (c > e) & (c > vw) & gap_ok
+    sell = cc_sell & (l < l.shift(1)) & ~up & (c < e) & (c < vw) & gap_ok
     return to_signals(df, buy, sell)
 
 
 STRATEGIES = {
-    "Donchian Breakout 20": (strat_donchian,
-                             "شراء عند إغلاق فوق أعلى قمة لآخر 20 شمعة (اختراق)، وبيع عند الإغلاق تحت أدنى قاع."),
+    "EMA 9 x VWAP Crossover": (strat_ema_vwap,
+                               "EMA 9 تقطع VWAP من الأسفل مع فجوة واضحة والسعر فوق الخطين؛ "
+                               "الدخول عند كسر الشمعة التالية لقمة شمعة الكروس."),
 }
 
 
@@ -808,7 +832,7 @@ def render(interval, strategy, by_strategy, errors, last_candle, market):
 
 tf = st.radio("الفريم", list(TIMEFRAMES), index=list(TIMEFRAMES).index("1h"),
               format_func=lambda k: TIMEFRAMES[k][0], horizontal=True, label_visibility="collapsed")
-strategy = "Donchian Breakout 20"
+strategy = "EMA 9 x VWAP Crossover"
 st.caption(STRATEGIES[strategy][1] + " — ممنوع الدخول يومي الاثنين والسبت (UTC).")
 
 with st.spinner("جاري جلب البيانات... (أول تشغيل قد يستغرق دقيقة، وبعدها يصبح سريعًا)"):
