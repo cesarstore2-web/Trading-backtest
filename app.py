@@ -20,8 +20,9 @@ _NOW = datetime.now(timezone.utc)
 HISTORY_DAYS = (_NOW - datetime(_NOW.year, 1, 1, tzinfo=timezone.utc)).days + 16  # من 1 يناير + إحماء
 
 TIMEFRAMES = {
-    "5m": ("⏱ 5 دقائق", 5), "15m": ("⏱ 15 دقيقة", 15), "30m": ("⏱ 30 دقيقة", 30),
+    "15m": ("⏱ 15 دقيقة", 15), "30m": ("⏱ 30 دقيقة", 30),
     "1h": ("⏱ 1 ساعة", 60), "4h": ("⏱ 4 ساعات", 240),
+    "1d": ("⏱ 1 يوم", 1440),
 }
 
 PAIRS = {
@@ -103,7 +104,7 @@ HT_AMP = int(setting("Amplitude لـ HalfTrend:", "ht_amp", 2, min_value=1, max_
 # ── إعدادات Donchian ──
 if show:
     st.markdown("**إعدادات Donchian:**")
-DON_N = int(setting("فترة Donchian (عدد الشموع):", "don_n", 20, min_value=2, max_value=200, step=1))
+DON_N = int(setting("فترة Donchian (عدد الشموع):", "don_n", 2, min_value=2, max_value=200, step=1))
 CONF_ON = setting_bool("تأكيد الاختراق: شمعة ثانية تغلق فوق المستوى", "conf_on", False)
 
 # ── الاستراتيجيات (مربعات ظاهرة دائمًا) ──
@@ -115,6 +116,15 @@ SELECTED = tuple(k for j, k in enumerate(STRAT_NAMES)
                  if _cols[j % 2].checkbox(k, value=(j == 0), key=f"s_{j}"))
 if not SELECTED:
     st.markdown('<div class="info">فعّل استراتيجية واحدة على الأقل.</div>', unsafe_allow_html=True)
+    st.stop()
+
+# ── العملات (مربعات ظاهرة دائمًا) ──
+st.markdown("**العملات (فعّل واحدة أو أكثر):**")
+_ccols = st.columns(3)
+COINS = tuple(k for j, k in enumerate(PAIRS)
+              if _ccols[j % 3].checkbox(k, value=True, key=f"c_{j}"))
+if not COINS:
+    st.markdown('<div class="info">فعّل عملة واحدة على الأقل.</div>', unsafe_allow_html=True)
     st.stop()
 
 # ثوابت معطّلة (حُذفت من الواجهة)
@@ -421,8 +431,8 @@ def month_stats(df):
 
 @st.cache_data(ttl=600, show_spinner=False)
 def compute(interval, mins, atr_sl, rr, allow_sell, ht_amp, names,
-            adx_on, adx_min, ma_on, conf_on, vol_on, vol_mult, trail_on, trail_x, don_n):
-    """يحسب كل الاستراتيجيات لكل العملات بالتوازي. النتيجة تُخزَّن 10 دقائق."""
+            adx_on, adx_min, ma_on, conf_on, vol_on, vol_mult, trail_on, trail_x, don_n, coins):
+    """يحسب كل الاستراتيجيات للعملات المختارة بالتوازي. النتيجة تُخزَّن 10 دقائق."""
     opts = {"adx_on": adx_on, "adx_min": adx_min, "ma_on": ma_on, "vol_on": vol_on,
             "vol_mult": vol_mult, "trail_on": trail_on, "trail_x": trail_x}
 
@@ -449,7 +459,7 @@ def compute(interval, mins, atr_sl, rr, allow_sell, ht_amp, names,
             return name, {}, None, str(e)[:120], {}
 
     with ThreadPoolExecutor(max_workers=6) as ex:
-        results = list(ex.map(work, PAIRS.items()))
+        results = list(ex.map(work, [(k, PAIRS[k]) for k in coins]))
 
     by_strategy = {k: [] for k in names}
     errors, last_candle, market = [], None, {}
@@ -877,6 +887,6 @@ st.caption("ممنوع الدخول يومي الاثنين والسبت (UTC)."
 with st.spinner("جاري جلب البيانات... (أول تشغيل قد يستغرق دقيقة، وبعدها يصبح سريعًا)"):
     by_strategy, errors, last_candle, market = compute(
         tf, TIMEFRAMES[tf][1], ATR_SL, RR, ALLOW_SELL, HT_AMP, SELECTED,
-        ADX_ON, ADX_MIN, MA_ON, CONF_ON, VOL_ON, VOL_MULT, TRAIL_ON, TRAIL_X, DON_N)
+        ADX_ON, ADX_MIN, MA_ON, CONF_ON, VOL_ON, VOL_MULT, TRAIL_ON, TRAIL_X, DON_N, COINS)
 
 render(tf, strategy, by_strategy, errors, last_candle, market)
