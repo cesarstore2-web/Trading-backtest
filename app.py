@@ -15,7 +15,6 @@ ATR_LEN = 14       # ATR بمتوسط بسيط (SMA)
 RISK_USD = 100.0   # مخاطرة ثابتة لكل صفقة: الخسارة = -100$ والربح = 100$ × R:R
 BLOCKED_WEEKDAYS = {0, 5}  # منع الدخول يوم الاثنين (0) والسبت (5) بتوقيت UTC
 ONE_TRADE_PER_COIN = False  # False = دخول كل الإشارات حتى لو كانت صفقة سابقة مفتوحة
-RVOL_LEN = 50      # متوسط الحجم لحساب RVOL (عدد الشموع)
 
 _NOW = datetime.now(timezone.utc)
 HISTORY_DAYS = (_NOW - datetime(_NOW.year, 1, 1, tzinfo=timezone.utc)).days + 16  # من 1 يناير + إحماء
@@ -25,9 +24,14 @@ TIMEFRAMES = {
     "1h": ("⏱ 1 ساعة", 60), "4h": ("⏱ 4 ساعات", 240),
 }
 
+# العملات الحلال المعتمدة (24 عملة) — أضف أو احذف من هنا فقط
 PAIRS = {
-    "Ethereum": "ETHUSDT", "NEAR": "NEARUSDT", "Injective": "INJUSDT",
-    "Chainlink": "LINKUSDT", "Hedera": "HBARUSDT",
+    "Bitcoin": "BTCUSDT", "Ethereum": "ETHUSDT", "Solana": "SOLUSDT", "Cardano": "ADAUSDT",
+    "Avalanche": "AVAXUSDT", "Polkadot": "DOTUSDT", "Chainlink": "LINKUSDT", "Cosmos": "ATOMUSDT",
+    "NEAR": "NEARUSDT", "Algorand": "ALGOUSDT", "Stellar": "XLMUSDT", "VeChain": "VETUSDT",
+    "Hedera": "HBARUSDT", "Filecoin": "FILUSDT", "ICP": "ICPUSDT", "Aptos": "APTUSDT",
+    "Arbitrum": "ARBUSDT", "Optimism": "OPUSDT", "Render": "RENDERUSDT", "The Graph": "GRTUSDT",
+    "Celestia": "TIAUSDT", "Sui": "SUIUSDT", "Injective": "INJUSDT", "Sei": "SEIUSDT",
 }
 BASES = ["https://data-api.binance.vision", "https://api.binance.com"]
 AR_MONTHS = ["يناير", "فبراير", "مارس", "أبريل", "مايو", "يونيو",
@@ -102,12 +106,11 @@ RR = setting("R : R :", "rr", 6.8, min_value=0.1, max_value=10.0, step=0.1, form
 ALLOW_SELL = setting_bool("تفعيل صفقات SELL (بيع على المكشوف)", "allow_sell", False)
 HT_ON = setting_bool("فلتر HalfTrend: شراء فقط إذا كان HalfTrend صاعدًا", "ht_on", True)
 HT_AMP = int(setting("Amplitude لـ HalfTrend:", "ht_amp", 2, min_value=1, max_value=50, step=1))
-GS_CHG = setting("ماسح Gann — أدنى تغيّر خلال 24 ساعة (%):", "gs_chg", 3.0,
-                 min_value=0.1, max_value=100.0, step=0.5, format="%.1f")
-GS_RVOL = setting("ماسح Gann — أدنى RVOL (حجم الشمعة ÷ متوسط 50 شمعة):", "gs_rvol", 1.5,
-                  min_value=0.1, max_value=50.0, step=0.1, format="%.1f")
-GS_HOD = setting("ماسح Gann — أقصى بعد عن قمة اليوم HOD (%):", "gs_hod", 1.0,
-                 min_value=0.0, max_value=20.0, step=0.1, format="%.1f")
+LR_LEN = int(setting("قناة الانحدار الخطي — الطول (عدد الشموع):", "lr_len", 100,
+                     min_value=10, max_value=1000, step=10))
+LR_MULT = setting("قناة الانحدار الخطي — مضاعف الانحراف المعياري:", "lr_mult", 2.0,
+                  min_value=0.5, max_value=5.0, step=0.1, format="%.1f")
+LR_CAP = setting_bool("قناة الانحدار الخطي: منع الشراء فوق الحد العلوي للقناة", "lr_cap", False)
 SIZE_NOTIONAL = True   # المبلغ = رأس المال المستثمر في الصفقة (مخفي)
 TRADE_USD = 100.0      # المبلغ لكل صفقة بالدولار (مخفي)
 
@@ -207,22 +210,33 @@ def halftrend_dir(df, amp=2):
     return trend
 
 
-def scanner_flags(df, mins, chg_min, rvol_min, hod_pct):
-    """فلتر مستوحى من ماسح GannChart AI (Top Gainers + RVOL + HOD Movers) مطبّق على الكريبتو.
-    شراء: تغيّر 24 ساعة ≥ chg_min%  و RVOL ≥ rvol_min  والإغلاق قرب قمة اليوم HOD (UTC).
-    بيع: العكس (تغيّر ≤ -chg_min% وقرب قاع اليوم LOD)."""
-    bpd = max(1, 1440 // mins)
-    c, v = df["close"], df["vol"]
-    chg = (c / c.shift(bpd) - 1) * 100
-    rvol = v / v.rolling(RVOL_LEN).mean().shift(1)
-    day = df["time"].dt.floor("D")
-    hod = df["high"].groupby(day).cummax()
-    lod = df["low"].groupby(day).cummin()
-    near_h = c >= hod * (1 - hod_pct / 100)
-    near_l = c <= lod * (1 + hod_pct / 100)
-    ok_v = rvol >= rvol_min
-    buy = ((chg >= chg_min) & ok_v & near_h).fillna(False).values.astype(bool)
-    sell = ((chg <= -chg_min) & ok_v & near_l).fillna(False).values.astype(bool)
+def linreg_flags(df, length, mult, cap):
+    """قناة الانحدار الخطي (Linear Regression Channel) محسوبة متحركة على الإغلاق.
+    الخط الأوسط = قيمة الانحدار الخطي عند الشمعة الحالية، والحدّان = ± mult × الانحراف المعياري للبواقي.
+    شراء: ميل القناة صاعد والإغلاق فوق الخط الأوسط (وإن فُعّل cap: وليس فوق الحد العلوي).
+    بيع: العكس."""
+    y = df["close"].values.astype(float)
+    n, L = len(y), int(length)
+    none = np.zeros(n, bool)
+    if L < 5 or n <= L:
+        return none, none.copy()
+    x = np.arange(L, dtype=float)
+    sxy = np.full(n, np.nan)
+    sxy[L - 1:] = np.convolve(y, x[::-1], mode="valid")  # Σ k·y لكل نافذة
+    s = pd.Series(y)
+    mean_y = s.rolling(L).mean().values
+    var_y = (s ** 2).rolling(L).mean().values - mean_y ** 2
+    mean_x, var_x = (L - 1) / 2, (L * L - 1) / 12
+    slope = (sxy / L - mean_x * mean_y) / var_x
+    mid = mean_y + slope * mean_x
+    std = np.sqrt(np.maximum(var_y - slope ** 2 * var_x, 0.0))
+    upper, lower = mid + mult * std, mid - mult * std
+    with np.errstate(invalid="ignore"):
+        buy = (slope > 0) & (y > mid)
+        sell = (slope < 0) & (y < mid)
+        if cap:
+            buy &= y <= upper
+            sell &= y >= lower
     return buy, sell
 
 
@@ -318,12 +332,12 @@ def simulate(df, sigs, atr, sl_mult, rr, risk_usd, allow_sell, name, trend=None,
             status, exit_time, busy = "OPEN", None, n
             move = (c[-1] - e) if buy else (e - c[-1])
             pnl = risk_usd * move / risk
-        gs_ok = True if flags is None else bool(flags["gs_buy" if buy else "gs_sell"][i])
+        lr_ok = True if flags is None else bool(flags["lr_buy" if buy else "lr_sell"][i])
         out.append({"name": name, "strat": strat, "side": s["side"], "time": s["time"], "entry": e,
                     "sl": sl, "tp": tp, "status": status, "exit": exit_time,
                     "pnl": pnl, "fresh": i == n - 1,
                     "ht_up": True if flags is None else bool(flags["ht"][i]),
-                    "gs_ok": gs_ok})
+                    "lr_ok": lr_ok})
     return out
 
 
@@ -339,15 +353,15 @@ def month_stats(df):
 
 
 @st.cache_data(ttl=600, show_spinner=False)
-def compute(interval, mins, atr_sl, rr, allow_sell, ht_amp, gs_chg, gs_rvol, gs_hod, names):
+def compute(interval, mins, atr_sl, rr, allow_sell, ht_amp, lr_len, lr_mult, lr_cap, names):
     """يحسب كل الاستراتيجيات لكل العملات بالتوازي. النتيجة تُخزَّن 10 دقائق."""
     def work(item):
         name, sym = item
         try:
             df = load_symbol(sym, interval, mins)
             atr = atr_sma(df, ATR_LEN)
-            gb, gsl = scanner_flags(df, mins, gs_chg, gs_rvol, gs_hod)
-            flags = {"ht": halftrend_dir(df, ht_amp) == 0, "gs_buy": gb, "gs_sell": gsl}
+            lb, ls = linreg_flags(df, lr_len, lr_mult, lr_cap)
+            flags = {"ht": halftrend_dir(df, ht_amp) == 0, "lr_buy": lb, "lr_sell": ls}
             res = {}
             for sname, (fn, _) in STRATEGIES.items():
                 res[sname] = simulate(df, fn(df), atr, atr_sl, rr, RISK_USD, allow_sell, name,
@@ -356,7 +370,7 @@ def compute(interval, mins, atr_sl, rr, allow_sell, ht_amp, gs_chg, gs_rvol, gs_
         except Exception as e:  # noqa: BLE001
             return name, {}, None, str(e)[:120], {}
 
-    with ThreadPoolExecutor(max_workers=6) as ex:
+    with ThreadPoolExecutor(max_workers=8) as ex:
         results = list(ex.map(work, PAIRS.items()))
 
     by_strategy = {k: [] for k in STRATEGIES}
@@ -629,11 +643,11 @@ def apply_dir(trades, ht_on):
             if (t["side"] == "BUY" and t["ht_up"]) or (t["side"] == "SELL" and not t["ht_up"])]
 
 
-def apply_scanner(trades, gs_on):
-    """فلتر ماسح Gann: يُبقي الصفقات التي حققت شروط (تغيّر 24س + RVOL + قرب HOD/LOD) لحظة الدخول."""
-    if not gs_on:
+def apply_linreg(trades, lr_on):
+    """فلتر قناة الانحدار الخطي: يُبقي الصفقات الموافقة لاتجاه القناة وموضع السعر منها لحظة الدخول."""
+    if not lr_on:
         return trades
-    return [t for t in trades if t["gs_ok"]]
+    return [t for t in trades if t["lr_ok"]]
 
 
 def halves(trades, now):
@@ -677,16 +691,16 @@ def render_filter_compare(title, label, raw, now, fn):
     st.caption("اعتمد الفلتر فقط إذا ظهرت ✅ في النصفين معًا. الفلتر يقلّل عدد الصفقات، فقد يحذف الرابحة مع الخاسرة.")
 
 
-def render(interval, active, by_strategy, errors, last_candle, market, gs_on):
+def render(interval, active, by_strategy, errors, last_candle, market, lr_on):
     now = datetime.now(timezone.utc)
     mins = TIMEFRAMES[interval][1]
 
     raw_base = [t for k in active for t in by_strategy[k]]
     raw = scale_trades(raw_base, SIZE_NOTIONAL, TRADE_USD)
     trades = apply_dir(raw, HT_ON)
-    trades = apply_scanner(trades, gs_on)
+    trades = apply_linreg(trades, lr_on)
     S = summarize(trades, now)
-    strategy = " + ".join(active) + (" + ماسح Gann" if gs_on else "")
+    strategy = " + ".join(active) + (" + قناة الانحدار الخطي" if lr_on else "")
     size_txt = (f"رأس مال ${TRADE_USD:,.0f} لكل صفقة" if SIZE_NOTIONAL
                 else f"مخاطرة ${TRADE_USD:,.0f} لكل صفقة")
     T, monthly = S["T"], S["monthly"]
@@ -761,8 +775,8 @@ def render(interval, active, by_strategy, errors, last_candle, market, gs_on):
     render_sizing(raw_base, now, mins)
     render_filter_compare("⚖️ فلتر HalfTrend: معه وبدونه", "HalfTrend", raw, now,
                           lambda x: apply_dir(x, True))
-    render_filter_compare("🔥 فلتر ماسح Gann: معه وبدونه", "ماسح Gann", raw, now,
-                          lambda x: apply_scanner(x, True))
+    render_filter_compare("📈 فلتر قناة الانحدار الخطي: معه وبدونه", "قناة الانحدار", raw, now,
+                          lambda x: apply_linreg(x, True))
     render_analysis(T, now, RR)
     render_diagnosis(T, now, mins, RR, monthly, market)
 
@@ -775,13 +789,13 @@ for _k, (_fn, _desc) in STRATEGIES.items():
         active.append(_k)
         st.caption(_desc)
 
-GS_ON = st.checkbox(
-    "🔥 فلتر ماسح Gann (Top Gainers + RVOL + HOD)", value=False, key="gs_on",
-    help="مستوحى من ماسح GannChart AI. شراء فقط إذا: تغيّر 24 ساعة ≥ الحد، RVOL ≥ الحد، "
-         "والإغلاق قرب قمة اليوم HOD. (بيع: العكس عند قاع اليوم).")
-if GS_ON:
-    st.caption(f"شراء فقط إذا: تغيّر 24س ≥ {GS_CHG:g}% — RVOL ≥ {GS_RVOL:g} — "
-               f"الإغلاق ضمن {GS_HOD:g}% من قمة اليوم HOD (UTC). عدّل الحدود من ⚙️ الإعدادات.")
+LR_ON = st.checkbox(
+    "📈 فلتر قناة الانحدار الخطي (Linear Regression Channel)", value=False, key="lr_on",
+    help="شراء فقط إذا كان ميل القناة صاعدًا والإغلاق فوق خطها الأوسط (بيع: العكس).")
+if LR_ON:
+    cap_txt = " — ممنوع الشراء فوق الحد العلوي" if LR_CAP else ""
+    st.caption(f"شراء فقط إذا كان ميل القناة صاعدًا والإغلاق فوق الخط الأوسط (طول {LR_LEN}، "
+               f"انحراف ×{LR_MULT:g}){cap_txt}. عدّل القيم من ⚙️ الإعدادات.")
 
 tf = st.radio("الفريم", list(TIMEFRAMES), index=list(TIMEFRAMES).index("1h"),
               format_func=lambda k: TIMEFRAMES[k][0], horizontal=True, label_visibility="collapsed")
@@ -792,7 +806,7 @@ if not active:
 else:
     with st.spinner("جاري جلب البيانات... (أول تشغيل قد يستغرق دقيقة، وبعدها يصبح سريعًا)"):
         by_strategy, errors, last_candle, market = compute(
-            tf, TIMEFRAMES[tf][1], ATR_SL, RR, ALLOW_SELL, HT_AMP, GS_CHG, GS_RVOL, GS_HOD,
+            tf, TIMEFRAMES[tf][1], ATR_SL, RR, ALLOW_SELL, HT_AMP, LR_LEN, LR_MULT, LR_CAP,
             tuple(STRATEGIES))
 
-    render(tf, active, by_strategy, errors, last_candle, market, GS_ON)
+    render(tf, active, by_strategy, errors, last_candle, market, LR_ON)
