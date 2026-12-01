@@ -912,8 +912,8 @@ strategy = SELECTED[0] if len(SELECTED) == 1 else f"{len(SELECTED)} استرات
 for _k in SELECTED:
     st.caption(f"{_k}: " + STRATEGIES[_k][1].format(n=DON_N))
 st.caption("ممنوع الدخول يومي الاثنين والسبت (UTC).")
-if LOSS_STOP > 0:
-    st.caption(f"🛑 إيقاف التداول: بعد {LOSS_STOP} صفقات خاسرة متتالية يتوقف الدخول حتى نهاية الشهر.")
+if MAX_PER_COIN > 0:
+    st.caption(f"🔒 لكل عملة: لا تُفتح صفقة جديدة إذا كان عدد المفتوحة {MAX_PER_COIN}، حتى تُغلق واحدة.")
 
 with st.spinner("جاري جلب البيانات... (أول تشغيل قد يستغرق دقيقة، وبعدها يصبح سريعًا)"):
     by_strategy, errors, last_candle, market = compute(
