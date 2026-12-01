@@ -400,20 +400,30 @@ def cls(v):
     return "pos" if v > 0.005 else "neg-t" if v < -0.005 else "zero"
 
 
+def closed_this_year(T, year):
+    """الصفقات المغلقة في السنة الحالية. تحوّل عمود exit إلى datetime دائمًا،
+    فلا يحدث خطأ .dt عندما تكون كل الصفقات مفتوحة أو القائمة فارغة."""
+    if T.empty:
+        return T
+    c = T[T["status"] != "OPEN"].copy()
+    c["exit"] = pd.to_datetime(c["exit"], utc=True)
+    return c[c["exit"].dt.year == year]
+
+
 def summarize(trades, now):
     T = pd.DataFrame(trades)
     r = {"T": T, "realized": 0.0, "floating": 0.0, "wins": 0, "losses": 0,
          "monthly": {m: 0.0 for m in range(1, now.month + 1)}}
     if T.empty:
         return r
-    closed = T[T["status"] != "OPEN"]
-    closed = closed[closed["exit"].dt.year == now.year]
+    closed = closed_this_year(T, now.year)
     r["realized"] = float(closed["pnl"].sum())
     r["wins"] = int((closed["status"] == "TP").sum())
     r["losses"] = int((closed["status"] == "SL").sum())
     r["floating"] = float(T[T["status"] == "OPEN"]["pnl"].sum())
-    for m, v in closed.groupby(closed["exit"].dt.month)["pnl"].sum().items():
-        r["monthly"][int(m)] = float(v)
+    if not closed.empty:
+        for m, v in closed.groupby(closed["exit"].dt.month)["pnl"].sum().items():
+            r["monthly"][int(m)] = float(v)
     r["monthly"][now.month] += r["floating"]  # العائمة تُحسب في الشهر الحالي
     return r
 
@@ -451,8 +461,7 @@ def render_analysis(T, now, rr):
     if T.empty:
         st.markdown('<div class="info">لا توجد صفقات كافية للتحليل.</div>', unsafe_allow_html=True)
         return
-    cl = T[T["status"] != "OPEN"]
-    cl = cl[cl["exit"].dt.year == now.year].copy()
+    cl = closed_this_year(T, now.year).copy()
     if cl.empty:
         st.markdown('<div class="info">لا توجد صفقات مغلقة بعد.</div>', unsafe_allow_html=True)
         return
@@ -511,11 +520,10 @@ def max_concurrent(g, step):
 
 def render_diagnosis(T, now, mins, rr, monthly, market):
     st.markdown("## 🔍 تشخيص الأشهر الخاسرة")
-    cl = T[T["status"] != "OPEN"] if not T.empty else T
+    cl = closed_this_year(T, now.year).copy()
     if cl.empty:
         st.markdown('<div class="info">لا توجد صفقات مغلقة للتشخيص.</div>', unsafe_allow_html=True)
         return
-    cl = cl[cl["exit"].dt.year == now.year].copy()
     cl["m"] = cl["exit"].dt.month
     step, be_wr = pd.Timedelta(minutes=mins), 100 / (1 + rr)
     ref = market.get("Bitcoin") or (next((v for v in market.values() if v), {}))
@@ -608,8 +616,7 @@ def scale_trades(trades, notional, amount):
 def render_sizing(base_trades, now, mins):
     st.markdown("## 📐 صافي الربح حسب المبلغ المستثمر في كل صفقة")
     T = pd.DataFrame(base_trades)
-    c = T[T["status"] != "OPEN"] if not T.empty else T
-    c = c[c["exit"].dt.year == now.year] if not c.empty else c
+    c = closed_this_year(T, now.year)
     if c.empty:
         st.markdown('<div class="info">لا توجد صفقات مغلقة بعد.</div>', unsafe_allow_html=True)
         return
@@ -654,8 +661,9 @@ def halves(trades, now):
     r = {"n": 0, "w": 0, "l": 0, "h1": 0.0, "h2": 0.0, "n1": 0, "n2": 0}
     if T.empty:
         return r
-    c = T[T["status"] != "OPEN"]
-    c = c[c["exit"].dt.year == now.year]
+    c = closed_this_year(T, now.year)
+    if c.empty:
+        return r
     for half, mask in ((1, c["exit"].dt.month <= 6), (2, c["exit"].dt.month > 6)):
         g = c[mask]
         r[f"h{half}"] = float(g["pnl"].sum())
