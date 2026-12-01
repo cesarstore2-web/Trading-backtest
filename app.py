@@ -24,9 +24,12 @@ TIMEFRAMES = {
     "1h": ("⏱ 1 ساعة", 60), "4h": ("⏱ 4 ساعات", 240),
 }
 
-PAIRS = {
-    "NEAR": "NEARUSDT", "Injective": "INJUSDT", "Chainlink": "LINKUSDT",
+ALL_PAIRS = {
+    "Ethereum": "ETHUSDT", "NEAR": "NEARUSDT", "Injective": "INJUSDT",
+    "Chainlink": "LINKUSDT", "Hedera": "HBARUSDT",
 }
+DEFAULT_COINS = {"Ethereum": False, "NEAR": True, "Injective": True,
+                 "Chainlink": True, "Hedera": False}
 BASES = ["https://data-api.binance.vision", "https://api.binance.com"]
 AR_MONTHS = ["يناير", "فبراير", "مارس", "أبريل", "مايو", "يونيو",
              "يوليو", "أغسطس", "سبتمبر", "أكتوبر", "نوفمبر", "ديسمبر"]
@@ -99,6 +102,11 @@ ATR_SL = setting("ATR SL:", "atr_sl", 10.0, min_value=0.1, max_value=30.0, step=
 RR = setting("R : R :", "rr", 10.0, min_value=0.1, max_value=30.0, step=0.1, format="%.2f")
 HT_ON = setting_bool("فلتر HalfTrend: شراء فقط إذا كان HalfTrend صاعدًا", "ht_on", True)
 HT_AMP = int(setting("Amplitude لـ HalfTrend:", "ht_amp", 2, min_value=1, max_value=50, step=1))
+
+if show:
+    st.markdown("**العملات:**")
+PAIRS = {name: sym for name, sym in ALL_PAIRS.items()
+         if setting_bool(f"🪙 {name}", f"coin_{name}", DEFAULT_COINS[name])}
 
 # ثوابت معطّلة (حُذفت من الواجهة)
 ALLOW_SELL = False
@@ -369,7 +377,7 @@ def month_stats(df):
 
 @st.cache_data(ttl=600, show_spinner=False)
 def compute(interval, mins, atr_sl, rr, allow_sell, ht_amp, names,
-            adx_on, adx_min, ma_on, conf_on, vol_on, vol_mult, trail_on, trail_x):
+            adx_on, adx_min, ma_on, conf_on, vol_on, vol_mult, trail_on, trail_x, coins):
     """يحسب كل الاستراتيجيات لكل العملات بالتوازي. النتيجة تُخزَّن 10 دقائق."""
     opts = {"adx_on": adx_on, "adx_min": adx_min, "ma_on": ma_on, "vol_on": vol_on,
             "vol_mult": vol_mult, "trail_on": trail_on, "trail_x": trail_x}
@@ -393,7 +401,7 @@ def compute(interval, mins, atr_sl, rr, allow_sell, ht_amp, names,
             return name, {}, None, str(e)[:120], {}
 
     with ThreadPoolExecutor(max_workers=6) as ex:
-        results = list(ex.map(work, PAIRS.items()))
+        results = list(ex.map(work, [(n, ALL_PAIRS[n]) for n in coins]))
 
     by_strategy = {k: [] for k in STRATEGIES}
     errors, last_candle, market = [], None, {}
@@ -795,9 +803,13 @@ tf = st.radio("الفريم", list(TIMEFRAMES), index=list(TIMEFRAMES).index("1h
 strategy = "Donchian Breakout 20"
 st.caption(STRATEGIES[strategy][1] + " — ممنوع الدخول يومي الاثنين والسبت (UTC).")
 
+if not PAIRS:
+    st.markdown('<div class="warn">اختر عملة واحدة على الأقل من ⚙️ الإعدادات.</div>', unsafe_allow_html=True)
+    st.stop()
+
 with st.spinner("جاري جلب البيانات... (أول تشغيل قد يستغرق دقيقة، وبعدها يصبح سريعًا)"):
     by_strategy, errors, last_candle, market = compute(
         tf, TIMEFRAMES[tf][1], ATR_SL, RR, ALLOW_SELL, HT_AMP, tuple(STRATEGIES),
-        ADX_ON, ADX_MIN, MA_ON, CONF_ON, VOL_ON, VOL_MULT, TRAIL_ON, TRAIL_X)
+        ADX_ON, ADX_MIN, MA_ON, CONF_ON, VOL_ON, VOL_MULT, TRAIL_ON, TRAIL_X, tuple(PAIRS))
 
 render(tf, strategy, by_strategy, errors, last_candle, market)
