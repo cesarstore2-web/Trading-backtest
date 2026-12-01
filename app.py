@@ -7,6 +7,7 @@ import numpy as np
 import pandas as pd
 import requests
 import streamlit as st
+from numpy.lib.stride_tricks import sliding_window_view
 
 st.set_page_config(page_title="Strategy Lab", page_icon="🧪", layout="centered")
 
@@ -15,6 +16,13 @@ ATR_LEN = 14       # ATR بمتوسط بسيط (SMA)
 RISK_USD = 100.0   # مخاطرة ثابتة لكل صفقة: الخسارة = -100$ والربح = 100$ × R:R
 BLOCKED_WEEKDAYS = {0, 5}  # منع الدخول يوم الاثنين (0) والسبت (5) بتوقيت UTC
 ONE_TRADE_PER_COIN = False  # False = دخول كل الإشارات حتى لو كانت صفقة سابقة مفتوحة
+
+STRUCT_PIVOT = 3    # عدد الشموع على كل جانب لتحديد القمة/القاع (استراتيجية الهيكل)
+STRUCT_WAIT = 12    # أقصى عدد شموع لانتظار شمعة التأكيد بعد تكوّن HL
+VP_LOOK = 120       # عدد الشموع لبناء الفوليوم بروفايل
+VP_BINS = 30        # عدد المستويات السعرية في البروفايل
+VP_RR = 2.0         # نسبة الهدف إلى الوقف في استراتيجية الفوليوم بروفايل
+VP_MAX_RISK_ATR = 3.0  # لا دخول إذا كان الوقف أبعد من 3 × ATR
 
 _NOW = datetime.now(timezone.utc)
 HISTORY_DAYS = (_NOW - datetime(_NOW.year, 1, 1, tzinfo=timezone.utc)).days + 16  # من 1 يناير + إحماء
@@ -223,7 +231,20 @@ def to_signals(df, buy, sell):
     return out
 
 
+def pack_signals(df, items, side, mirror=False):
+    """يحوّل (فهرس، دخول، وقف، هدف) إلى إشارات تحمل وقفها وهدفها الخاصين.
+    mirror=True: النتائج حُسبت على أسعار معكوسة (للبيع) فتُعاد إلى الأسعار الحقيقية."""
+    out, times = [], df["time"]
+    for i, e, sl, tp in items:
+        if mirror:
+            e, sl, tp = -e, -sl, -tp
+        out.append({"side": side, "i": int(i), "time": times.iloc[int(i)],
+                    "entry": float(e), "sl": float(sl), "tp": float(tp)})
+    return out
+
+
 # ───────────────────── الاستراتيجيات (كل واحدة مستقلة) ─────────────────────
+# 1) Donchian Breakout
 def strat_donchian(df, n=20):
     c = df["close"]
     hh = df["high"].rolling(n).max().shift(1)
@@ -233,9 +254,120 @@ def strat_donchian(df, n=20):
     return to_signals(df, buy, sell)
 
 
+# 2) الصورة الأولى: الهيكل (HL / LH) — الوقف تحت آخر HL والهدف تحت آخر LH
+def _struct_core(o, h, l, c, atr, k=STRUCT_PIVOT, wait=STRUCT_WAIT):
+    """شراء: قاع L → ارتداد H1 → كسر الهيكل (إغلاق فوق H1) → HL أعلى من L
+    → الدخول عند أول شمعة صاعدة بعد تأكيد HL. الوقف تحت HL، الهدف تحت آخر قمة أدنى LH."""
+    n = len(c)
+    if n <= 2 * k + 2:
+        return []
+    is_h = np.zeros(n, bool)
+    is_l = np.zeros(n, bool)
+    is_h[k:n - k] = sliding_window_view(h, 2 * k + 1).argmax(axis=1) == k
+    is_l[k:n - k] = sliding_window_view(l, 2 * k + 1).argmin(axis=1) == k
+    highs, lows, pend, out = [], [], [], []
+    for t in range(2 * k, n):
+        p = t - k  # القمة/القاع تتأكد بعد k شمعة (بدون نظر للمستقبل)
+        if is_h[p]:
+            highs.append((p, h[p]))
+        if is_l[p]:
+            lows.append((p, l[p]))
+            cand = lows[-7:-1]
+            if cand and l[p] > min(x[1] for x in cand):
+                iL, Lp = min(cand, key=lambda x: x[1])
+                rh = highs[-14:]
+                before = [x for x in rh if x[0] < iL]
+                between = [x for x in rh if iL < x[0] < p]
+                if before and between:
+                    LH, H1 = before[-1], between[0]
+                    if H1[1] < LH[1] and c[H1[0] + 1:p + 1].max() > H1[1]:
+                        pend.append((l[p], LH[1], t))
+        keep = []
+        for hlp, lh, born in pend:
+            if c[t] < hlp or t - born > wait:
+                continue  # الهيكل انكسر أو انتهت المهلة
+            if c[t] > o[t] and c[t] > c[t - 1]:  # شمعة تأكيد صاعدة
+                a = atr[t] if np.isfinite(atr[t]) else 0.0
+                e = c[t]
+                sl = min(hlp, l[t]) - 0.1 * a
+                tp = lh * 0.999
+                risk = e - sl
+                if risk > 0 and (tp - e) >= risk:
+                    out.append((t, e, sl, tp))
+                continue
+            keep.append((hlp, lh, born))
+        pend = keep
+    return out
+
+
+def strat_structure(df):
+    o, h, l, c = (df[x].values for x in ("open", "high", "low", "close"))
+    atr = atr_sma(df, ATR_LEN).values
+    longs = _struct_core(o, h, l, c, atr)
+    shorts = _struct_core(-o, -l, -h, -c, atr)  # معكوس الأسعار = صفقات بيع
+    sigs = pack_signals(df, longs, "BUY") + pack_signals(df, shorts, "SELL", True)
+    sigs.sort(key=lambda s: s["i"])
+    return sigs
+
+
+# 3) الصورة الثانية: الفوليوم بروفايل — منطقة العرض عند POC، إعادة اختبار، دخول بعد تأكيد
+def _vp_core(o, h, l, c, v, atr, look=VP_LOOK, bins=VP_BINS, rr=VP_RR):
+    """بيع: بروفايل آخر look شمعة → POC (أعلى حجم) = منطقة عرض (POC ± 0.5 ATR).
+    السعر كان فوق المنطقة وهبط وعاد يختبرها من الأسفل، ثم شمعة رفض هابطة (ظل علوي ≥ الجسم)
+    تغلق تحت POC. الوقف فوق المنطقة، الهدف = rr × المخاطرة."""
+    n = len(c)
+    body = np.abs(c - o)
+    upw = h - np.maximum(o, c)
+    cand = np.flatnonzero((c < o) & (upw >= body) & (upw > 0))
+    out, last = [], -10 ** 9
+    for i in cand:
+        if i < look or i - last < 10:
+            continue
+        a = atr[i]
+        if not np.isfinite(a) or a <= 0:
+            continue
+        lo = i - look
+        hh, ll = h[lo:i], l[lo:i]
+        pmin, pmax = ll.min(), hh.max()
+        if pmax <= pmin:
+            continue
+        tpx = (hh + ll + c[lo:i]) / 3
+        hist, edges = np.histogram(tpx, bins=bins, range=(pmin, pmax), weights=v[lo:i])
+        k = int(hist.argmax())
+        poc = (edges[k] + edges[k + 1]) / 2
+        zl, zh = poc - 0.5 * a, poc + 0.5 * a
+        if h[i] < zl or c[i] >= poc or c[i - 1] >= zh:
+            continue  # لم يختبر المنطقة من الأسفل أو لم يُغلق تحت POC
+        if c[max(0, i - 40):i].max() <= zh:
+            continue  # لم يكن هناك هبوط من الأعلى
+        e = c[i]
+        sl = max(h[i], zh) + 0.1 * a
+        risk = sl - e
+        if risk <= 0 or risk > VP_MAX_RISK_ATR * a:
+            continue
+        out.append((i, e, sl, e - rr * risk))
+        last = i
+    return out
+
+
+def strat_volume(df):
+    o, h, l, c, v = (df[x].values for x in ("open", "high", "low", "close", "vol"))
+    atr = atr_sma(df, ATR_LEN).values
+    shorts = _vp_core(o, h, l, c, v, atr)
+    longs = _vp_core(-o, -l, -h, -c, v, atr)  # معكوس الأسعار = منطقة طلب وصفقات شراء
+    sigs = pack_signals(df, longs, "BUY", True) + pack_signals(df, shorts, "SELL")
+    sigs.sort(key=lambda s: s["i"])
+    return sigs
+
+
 STRATEGIES = {
     "Donchian Breakout 20": (strat_donchian,
                              "شراء عند إغلاق فوق أعلى قمة لآخر 20 شمعة (اختراق)، وبيع عند الإغلاق تحت أدنى قاع."),
+    "الهيكل HL/LH": (strat_structure,
+                     "كسر الهيكل ثم قاع أعلى HL: دخول بعد شمعة تأكيد، الوقف تحت آخر HL، والهدف تحت آخر قمة أدنى LH."),
+    "الفوليوم بروفايل": (strat_volume,
+                         "POC = منطقة عرض/طلب. دخول بعد إعادة اختبار المنطقة وشمعة رفض تأكيدية، "
+                         f"الوقف خلف المنطقة والهدف {VP_RR:g}R."),
 }
 
 
@@ -266,8 +398,9 @@ def resolve(lo, hi, buy, e, sl, tp, trig, risk_usd, rr):
     return None
 
 
-def simulate(df, sigs, atr, sl_mult, rr, risk_usd, allow_sell, name, trend=None, be_r=0.0, flags=None):
+def simulate(df, sigs, atr, sl_mult, rr, risk_usd, allow_sell, name, trend=None, be_r=0.0, flags=None, strat=""):
     """مخاطرة ثابتة risk_usd لكل صفقة.
+    الإشارة قد تحمل وقفها وهدفها (sl/tp)؛ وإلا يُحسبان من ATR و R:R.
     be_r > 0: عند بلوغ السعر ربح be_r×R يُنقل الوقف إلى سعر الدخول (من الشمعة التالية)،
     فإن عاد السعر إليه تُغلق الصفقة بالتعادل (BE) بربح 0."""
     h, l, c = df["high"].values, df["low"].values, df["close"].values
@@ -287,19 +420,27 @@ def simulate(df, sigs, atr, sl_mult, rr, risk_usd, allow_sell, name, trend=None,
             tv = trend.iloc[i]
             if (s["side"] == "BUY" and e <= tv) or (s["side"] == "SELL" and e >= tv):
                 continue
-        risk = atr.iloc[i] * sl_mult
-        if not np.isfinite(risk) or risk <= 0:
-            continue
         buy = s["side"] == "BUY"
-        sl = e - risk if buy else e + risk
-        tp = e + risk * rr if buy else e - risk * rr
+        if "sl" in s:  # استراتيجية لها وقف وهدف خاصان
+            sl, tp = s["sl"], s["tp"]
+            risk = abs(e - sl)
+            if not np.isfinite(risk) or risk <= 0:
+                continue
+            rr_t = abs(tp - e) / risk
+        else:
+            risk = atr.iloc[i] * sl_mult
+            if not np.isfinite(risk) or risk <= 0:
+                continue
+            sl = e - risk if buy else e + risk
+            tp = e + risk * rr if buy else e - risk * rr
+            rr_t = rr
         trig = None
-        if be_r and be_r < rr:
+        if be_r and be_r < rr_t:
             trig = e + risk * be_r if buy else e - risk * be_r
         lo_all, hi_all = l[i + 1:], h[i + 1:]
         w, res = 1500, None
         while True:  # نافذة بحث تتسع تدريجيًا (أسرع بكثير على الفريمات الصغيرة)
-            res = resolve(lo_all[:w], hi_all[:w], buy, e, sl, tp, trig, risk_usd, rr)
+            res = resolve(lo_all[:w], hi_all[:w], buy, e, sl, tp, trig, risk_usd, rr_t)
             if res is not None or w >= lo_all.size:
                 break
             w *= 4
@@ -312,7 +453,7 @@ def simulate(df, sigs, atr, sl_mult, rr, risk_usd, allow_sell, name, trend=None,
             status, exit_time, busy = "OPEN", None, n
             move = (c[-1] - e) if buy else (e - c[-1])
             pnl = risk_usd * move / risk
-        out.append({"name": name, "side": s["side"], "time": s["time"], "entry": e,
+        out.append({"name": name, "strat": strat, "side": s["side"], "time": s["time"], "entry": e,
                     "sl": sl, "tp": tp, "status": status, "exit": exit_time,
                     "pnl": pnl, "fresh": i == n - 1,
                     "ht_up": True if flags is None else bool(flags["ht"][i])})
@@ -341,7 +482,8 @@ def compute(interval, mins, atr_sl, rr, allow_sell, be_r, ht_amp, names):
             flags = {"ht": halftrend_dir(df, ht_amp) == 0}
             res = {}
             for sname, (fn, _) in STRATEGIES.items():
-                res[sname] = simulate(df, fn(df), atr, atr_sl, rr, RISK_USD, allow_sell, name, None, be_r, flags)
+                res[sname] = simulate(df, fn(df), atr, atr_sl, rr, RISK_USD, allow_sell, name,
+                                      None, be_r, flags, sname)
             return name, res, df["time"].iloc[-1], None, month_stats(df)
         except Exception as e:  # noqa: BLE001
             return name, {}, None, str(e)[:120], {}
@@ -439,6 +581,7 @@ def render_analysis(T, now, rr):
     cl["half"] = np.where(cl["exit"] <= mid, 1, 2)
     hb = (cl["time"].dt.hour // 4) * 4
     dims = {
+        "الاستراتيجيات": cl["strat"],
         "العملات": cl["name"],
         "ساعات الدخول (UTC)": hb.map(lambda x: f"{x:02d}:00–{(x + 4) % 24:02d}:00"),
         "أيام الأسبوع": cl["time"].dt.dayofweek.map(lambda x: DOW[x]),
@@ -451,7 +594,7 @@ def render_analysis(T, now, rr):
     be_wr = 100 / (1 + rr)
     st.markdown(
         f'<div class="mrow"><span>{icon} الاستراتيجية بأكملها: <b>{label}</b><br>'
-        f'<small>{n_all} صفقة — نقطة التعادل لنسبة النجاح {be_wr:.1f}% — '
+        f'<small>{n_all} صفقة — نقطة التعادل لنسبة النجاح {be_wr:.1f}% (عند R:R الافتراضي) — '
         f'النصف الأول {money(n1_all)} / النصف الثاني {money(n2_all)}</small></span>'
         f'<b class="{cls(net_all)}">{money(net_all)}</b></div>', unsafe_allow_html=True)
     st.caption(f"الحكم 🚫 يتطلب {MIN_N} صفقة على الأقل وخسارة في **نصفي** السنة معًا. "
@@ -663,16 +806,33 @@ def halves(trades, now):
     return r
 
 
-def render(interval, strategy, by_strategy, errors, last_candle, market):
+def render_strategy_split(trades, active, now):
+    """مساهمة كل استراتيجية مفعّلة."""
+    st.markdown("#### 🧩 مساهمة كل استراتيجية")
+    rows = ""
+    for k in active:
+        S = summarize([t for t in trades if t["strat"] == k], now)
+        cnt = S["wins"] + S["losses"]
+        wr = S["wins"] / cnt * 100 if cnt else 0.0
+        tot = S["realized"] + S["floating"]
+        rows += (f'<div class="mrow"><span><b>{k}</b><br>'
+                 f'<small>✅ {S["wins"]} / ❌ {S["losses"]} / ➖ {S["be"]} — نجاح {wr:.1f}% — '
+                 f'محققة {money(S["realized"])} / عائمة {money(S["floating"])}</small></span>'
+                 f'<b class="{cls(tot)}">{money(tot)}</b></div>')
+    st.markdown(rows, unsafe_allow_html=True)
+
+
+def render(interval, active, by_strategy, errors, last_candle, market):
     now = datetime.now(timezone.utc)
     mins = TIMEFRAMES[interval][1]
     step = pd.Timedelta(minutes=mins)
 
-    raw_base = by_strategy[strategy]
+    raw_base = [t for k in active for t in by_strategy[k]]
     raw = scale_trades(raw_base, SIZE_NOTIONAL, TRADE_USD)
     trades = raw
     trades = apply_dir(trades, HT_ON)
     S = summarize(trades, now)
+    strategy = " + ".join(active)
     size_txt = (f"رأس مال ${TRADE_USD:,.0f} لكل صفقة" if SIZE_NOTIONAL
                 else f"مخاطرة ${TRADE_USD:,.0f} لكل صفقة")
     T, monthly = S["T"], S["monthly"]
@@ -711,6 +871,8 @@ def render(interval, strategy, by_strategy, errors, last_candle, market):
         for m, v in monthly.items())
     st.markdown(rows, unsafe_allow_html=True)
 
+    render_strategy_split(trades, active, now)
+
     st.markdown("## 🚨 التوصيات الحالية")
     if last_candle is not None:
         st.caption(f"آخر شمعة مغلقة: {last_candle.strftime('%Y-%m-%d %H:%M')} UTC")
@@ -725,7 +887,7 @@ def render(interval, strategy, by_strategy, errors, last_candle, market):
             st.markdown(
                 f"""
 <div class="rec {'' if buy else 'sell'}">
-  {'🟢 شراء' if buy else '🔴 بيع'} <b>{r['name']}</b> — {interval}<br>
+  {'🟢 شراء' if buy else '🔴 بيع'} <b>{r['name']}</b> — {interval} — {r['strat']}<br>
   الدخول: <span class="num">{r['entry']:.6g}</span><br>
   وقف الخسارة: <span class="num">{r['sl']:.6g}</span><br>
   الهدف: <span class="num">{r['tp']:.6g}</span><br>
@@ -740,7 +902,7 @@ def render(interval, strategy, by_strategy, errors, last_candle, market):
 
     if not T.empty and (T["status"] == "OPEN").any():
         with st.expander("📂 الصفقات المفتوحة"):
-            o = T[T["status"] == "OPEN"][["name", "side", "time", "entry", "sl", "tp", "pnl"]].copy()
+            o = T[T["status"] == "OPEN"][["name", "strat", "side", "time", "entry", "sl", "tp", "pnl"]].copy()
             o["time"] = o["time"].dt.strftime("%m-%d %H:%M")
             o["pnl"] = o["pnl"].round(2)
             st.dataframe(o, use_container_width=True, hide_index=True)
@@ -751,13 +913,24 @@ def render(interval, strategy, by_strategy, errors, last_candle, market):
     render_diagnosis(T, now, TIMEFRAMES[interval][1], RR, monthly, market)
 
 
+# ───────────────────── مربعات تفعيل الاستراتيجيات ─────────────────────
+st.markdown("### 🎛 تفعيل الاستراتيجيات")
+active = []
+for _k, (_fn, _desc) in STRATEGIES.items():
+    if st.checkbox(_k, value=(_k == "Donchian Breakout 20"), key="on_" + _k, help=_desc):
+        active.append(_k)
+        st.caption(_desc)
+
 tf = st.radio("الفريم", list(TIMEFRAMES), index=list(TIMEFRAMES).index("1h"),
               format_func=lambda k: TIMEFRAMES[k][0], horizontal=True, label_visibility="collapsed")
-strategy = "Donchian Breakout 20"
-st.caption(STRATEGIES[strategy][1] + " — ممنوع الدخول يومي الاثنين والسبت (UTC).")
+st.caption("ممنوع الدخول يومي الاثنين والسبت (UTC).")
 
-with st.spinner("جاري جلب البيانات... (أول تشغيل قد يستغرق دقيقة، وبعدها يصبح سريعًا)"):
-    by_strategy, errors, last_candle, market = compute(
-        tf, TIMEFRAMES[tf][1], ATR_SL, RR, ALLOW_SELL, BE_TRIGGER, HT_AMP, tuple(STRATEGIES))
+if not active:
+    st.markdown('<div class="info">فعّل استراتيجية واحدة على الأقل من المربعات أعلاه.</div>',
+                unsafe_allow_html=True)
+else:
+    with st.spinner("جاري جلب البيانات... (أول تشغيل قد يستغرق دقيقة، وبعدها يصبح سريعًا)"):
+        by_strategy, errors, last_candle, market = compute(
+            tf, TIMEFRAMES[tf][1], ATR_SL, RR, ALLOW_SELL, BE_TRIGGER, HT_AMP, tuple(STRATEGIES))
 
-render(tf, strategy, by_strategy, errors, last_candle, market)
+    render(tf, active, by_strategy, errors, last_candle, market)
