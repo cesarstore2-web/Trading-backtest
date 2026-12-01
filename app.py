@@ -100,8 +100,8 @@ ATR_SL = setting("ATR SL:", "atr_sl", 10.0, min_value=0.1, max_value=30.0, step=
 RR = setting("R : R :", "rr", 10.0, min_value=0.1, max_value=30.0, step=0.1, format="%.2f")
 HT_ON = setting_bool("فلتر HalfTrend: شراء فقط إذا كان HalfTrend صاعدًا", "ht_on", True)
 HT_AMP = int(setting("Amplitude لـ HalfTrend:", "ht_amp", 2, min_value=1, max_value=50, step=1))
-LOSS_STOP = int(setting("إيقاف التداول بعد عدد صفقات خاسرة متتالية (0 = معطّل):", "loss_stop", 0,
-                        min_value=0, max_value=50, step=1))
+MAX_PER_COIN = int(setting("عدد الصفقات المسموح بها لكل عملة (مفتوحة معًا، 0 = بلا حد):", "max_per_coin", 0,
+                           min_value=0, max_value=50, step=1))
 
 # ── إعدادات Donchian ──
 if show:
@@ -733,32 +733,29 @@ def apply_dir(trades, ht_on):
             if (t["side"] == "BUY" and t["ht_up"]) or (t["side"] == "SELL" and not t["ht_up"])]
 
 
-def apply_loss_stop(trades, n):
-    """إيقاف التداول: بعد n صفقات خاسرة متتالية (حسب وقت الإغلاق) لا تُفتح صفقات جديدة
-    حتى نهاية الشهر الحالي. أي صفقة رابحة تصفّر العدّاد، وفي بداية الشهر الجديد يُستأنف التداول."""
+def apply_max_per_coin(trades, n):
+    """الحد الأقصى لعدد الصفقات المفتوحة معًا لكل عملة. الإشارة التي تأتي والعدد ممتلئ تُتجاهل.
+    n = 0: بلا حد. n = 1: صفقة واحدة فقط لكل عملة في كل وقت."""
     if n <= 0 or not trades:
         return trades
     import heapq
-    order = sorted(trades, key=lambda t: t["time"])
-    pending, taken = [], []
-    streak, blocked = 0, None
-    for k, t in enumerate(order):
-        while pending and pending[0][0] <= t["time"]:  # صفقات أُغلقت قبل هذه الإشارة
-            _, _, x = heapq.heappop(pending)
-            if x["status"] == "TP":
-                streak = 0
-            elif x["status"] == "SL":
-                streak += 1
-                if streak >= n:
-                    blocked = (x["exit"].year, x["exit"].month)
-        cur = (t["time"].year, t["time"].month)
-        if blocked is not None and blocked != cur:  # شهر جديد: استئناف
-            blocked, streak = None, 0
-        if blocked == cur:
-            continue
-        taken.append(t)
-        if t["status"] != "OPEN":
-            heapq.heappush(pending, (t["exit"], k, t))
+    by_coin = {}
+    for t in sorted(trades, key=lambda t: t["time"]):
+        by_coin.setdefault(t["name"], []).append(t)
+    taken = []
+    for lst in by_coin.values():
+        exits, forever = [], 0  # أوقات إغلاق الصفقات المقبولة / عدد التي ما زالت مفتوحة
+        for t in lst:
+            while exits and exits[0] <= t["time"]:
+                heapq.heappop(exits)
+            if forever + len(exits) >= n:
+                continue
+            taken.append(t)
+            if t["status"] == "OPEN":
+                forever += 1
+            else:
+                heapq.heappush(exits, t["exit"])
+    taken.sort(key=lambda t: t["time"])
     return taken
 
 
@@ -806,7 +803,7 @@ def render_compare(by_strategy, now):
     st.markdown("## 🧪 مقارنة الاستراتيجيات المفعّلة")
     rows = ""
     for k, tr in by_strategy.items():
-        S = summarize(apply_loss_stop(apply_dir(scale_trades(tr, SIZE_NOTIONAL, TRADE_USD), HT_ON), LOSS_STOP), now)
+        S = summarize(apply_max_per_coin(apply_dir(scale_trades(tr, SIZE_NOTIONAL, TRADE_USD), HT_ON), MAX_PER_COIN), now)
         tot, cnt = S["realized"] + S["floating"], S["wins"] + S["losses"]
         wr = S["wins"] / cnt * 100 if cnt else 0.0
         rows += (f'<div class="mrow"><span><b>{k}</b><br><small>{cnt} صفقة مغلقة — نجاح {wr:.1f}% — '
@@ -828,7 +825,7 @@ def render(interval, strategy, by_strategy, errors, last_candle, market):
                 seen.add(key)
                 raw_base.append(t)
     raw = scale_trades(raw_base, SIZE_NOTIONAL, TRADE_USD)
-    trades = apply_loss_stop(apply_dir(raw, HT_ON), LOSS_STOP)
+    trades = apply_max_per_coin(apply_dir(raw, HT_ON), MAX_PER_COIN)
     S = summarize(trades, now)
     size_txt = (f"رأس مال ${TRADE_USD:,.0f} لكل صفقة" if SIZE_NOTIONAL
                 else f"مخاطرة ${TRADE_USD:,.0f} لكل صفقة")
