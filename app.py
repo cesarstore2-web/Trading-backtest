@@ -806,6 +806,7 @@ def render(interval, strategy, by_strategy, errors, last_candle, market):
     total = S["realized"] + S["floating"]
     cnt = wins + losses
     rate = (wins / cnt * 100) if cnt else 0.0
+    opens = int((T["status"] == "OPEN").sum()) if not T.empty else 0
 
     st.markdown(
         f"""
@@ -815,7 +816,7 @@ def render(interval, strategy, by_strategy, errors, last_candle, market):
   <div class="stats">✅ رابحة: {wins} &nbsp;|&nbsp; ❌ خاسرة: {losses} &nbsp;|&nbsp;
     🎯 النسبة: <span class="num">{rate:.1f}%</span></div>
   <div class="sub">محققة: <span class="num">{money(S['realized'])}</span> &nbsp;|&nbsp;
-    عائمة: <span class="num">{money(S['floating'])}</span></div>
+    عائمة: <span class="num">{money(S['floating'])}</span> &nbsp;|&nbsp; 🔓 مفتوحة: {opens}</div>
 </div>
 """,
         unsafe_allow_html=True,
