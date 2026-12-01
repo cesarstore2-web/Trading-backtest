@@ -24,12 +24,9 @@ TIMEFRAMES = {
     "1h": ("⏱ 1 ساعة", 60), "4h": ("⏱ 4 ساعات", 240),
 }
 
-# العملات الحلال المعتمدة (13 عملة بعد حذف الخاسرة) — أضف أو احذف من هنا فقط
 PAIRS = {
-    "Bitcoin": "BTCUSDT", "Ethereum": "ETHUSDT", "Solana": "SOLUSDT", "Avalanche": "AVAXUSDT",
-    "Chainlink": "LINKUSDT", "NEAR": "NEARUSDT", "VeChain": "VETUSDT", "Hedera": "HBARUSDT",
-    "Arbitrum": "ARBUSDT", "The Graph": "GRTUSDT", "Celestia": "TIAUSDT", "Injective": "INJUSDT",
-    "Sei": "SEIUSDT",
+    "Ethereum": "ETHUSDT", "NEAR": "NEARUSDT", "Injective": "INJUSDT",
+    "Chainlink": "LINKUSDT", "Hedera": "HBARUSDT",
 }
 BASES = ["https://data-api.binance.vision", "https://api.binance.com"]
 AR_MONTHS = ["يناير", "فبراير", "مارس", "أبريل", "مايو", "يونيو",
@@ -102,13 +99,11 @@ def setting_bool(label, key, default):
 ATR_SL = setting("ATR SL:", "atr_sl", 9.0, min_value=0.1, max_value=10.0, step=0.1, format="%.2f")
 RR = setting("R : R :", "rr", 6.8, min_value=0.1, max_value=10.0, step=0.1, format="%.2f")
 ALLOW_SELL = setting_bool("تفعيل صفقات SELL (بيع على المكشوف)", "allow_sell", False)
+BE_ON = setting_bool("تفعيل Breakeven (نقل الوقف إلى سعر الدخول)", "be_on", False)
+BE_R = setting("تفعيل Breakeven عند ربح (R):", "be_r", 2.4, min_value=0.1, max_value=10.0, step=0.1, format="%.1f")
+BE_TRIGGER = BE_R if BE_ON else 0.0
 HT_ON = setting_bool("فلتر HalfTrend: شراء فقط إذا كان HalfTrend صاعدًا", "ht_on", True)
 HT_AMP = int(setting("Amplitude لـ HalfTrend:", "ht_amp", 2, min_value=1, max_value=50, step=1))
-LR_LEN = int(setting("قناة الانحدار الخطي — الطول (عدد الشموع):", "lr_len", 100,
-                     min_value=10, max_value=1000, step=10))
-LR_MULT = setting("قناة الانحدار الخطي — مضاعف الانحراف المعياري:", "lr_mult", 2.0,
-                  min_value=0.5, max_value=5.0, step=0.1, format="%.1f")
-LR_CAP = setting_bool("قناة الانحدار الخطي: منع الشراء فوق الحد العلوي للقناة", "lr_cap", False)
 SIZE_NOTIONAL = True   # المبلغ = رأس المال المستثمر في الصفقة (مخفي)
 TRADE_USD = 100.0      # المبلغ لكل صفقة بالدولار (مخفي)
 
@@ -208,36 +203,6 @@ def halftrend_dir(df, amp=2):
     return trend
 
 
-def linreg_flags(df, length, mult, cap):
-    """قناة الانحدار الخطي (Linear Regression Channel) محسوبة متحركة على الإغلاق.
-    الخط الأوسط = قيمة الانحدار الخطي عند الشمعة الحالية، والحدّان = ± mult × الانحراف المعياري للبواقي.
-    شراء: ميل القناة صاعد والإغلاق فوق الخط الأوسط (وإن فُعّل cap: وليس فوق الحد العلوي).
-    بيع: العكس."""
-    y = df["close"].values.astype(float)
-    n, L = len(y), int(length)
-    none = np.zeros(n, bool)
-    if L < 5 or n <= L:
-        return none, none.copy()
-    x = np.arange(L, dtype=float)
-    sxy = np.full(n, np.nan)
-    sxy[L - 1:] = np.convolve(y, x[::-1], mode="valid")  # Σ k·y لكل نافذة
-    s = pd.Series(y)
-    mean_y = s.rolling(L).mean().values
-    var_y = (s ** 2).rolling(L).mean().values - mean_y ** 2
-    mean_x, var_x = (L - 1) / 2, (L * L - 1) / 12
-    slope = (sxy / L - mean_x * mean_y) / var_x
-    mid = mean_y + slope * mean_x
-    std = np.sqrt(np.maximum(var_y - slope ** 2 * var_x, 0.0))
-    upper, lower = mid + mult * std, mid - mult * std
-    with np.errstate(invalid="ignore"):
-        buy = (slope > 0) & (y > mid)
-        sell = (slope < 0) & (y < mid)
-        if cap:
-            buy &= y <= upper
-            sell &= y >= lower
-    return buy, sell
-
-
 def atr_sma(df, n):
     pc = df["close"].shift(1)
     tr = pd.concat([df["high"] - df["low"],
@@ -258,7 +223,7 @@ def to_signals(df, buy, sell):
     return out
 
 
-# ───────────────────── الاستراتيجيات ─────────────────────
+# ───────────────────── الاستراتيجيات (كل واحدة مستقلة) ─────────────────────
 def strat_donchian(df, n=20):
     c = df["close"]
     hh = df["high"].rolling(n).max().shift(1)
@@ -279,18 +244,32 @@ def _first(arr):
     return int(arr[0]) if arr.size else None
 
 
-def resolve(lo, hi, buy, sl, tp, risk_usd, rr):
+def resolve(lo, hi, buy, e, sl, tp, trig, risk_usd, rr):
     """يحدد نتيجة الصفقة داخل نافذة الشموع (lo, hi). يعيد (الحالة, الربح, الفهرس) أو None إن لم تُحسم."""
     js = _first(np.flatnonzero(lo <= sl) if buy else np.flatnonzero(hi >= sl))
     jt = _first(np.flatnonzero(hi >= tp) if buy else np.flatnonzero(lo <= tp))
+    jb = None
+    if trig is not None:
+        jb = _first(np.flatnonzero(hi >= trig) if buy else np.flatnonzero(lo <= trig))
+    if jb is not None and (js is None or jb < js):
+        nl, nh = lo[jb + 1:], hi[jb + 1:]
+        jbe = _first(np.flatnonzero(nl <= e) if buy else np.flatnonzero(nh >= e))
+        jbe = jbe + jb + 1 if jbe is not None else None
+        if jt is not None and (jbe is None or jt < jbe):
+            return "TP", risk_usd * rr, jt
+        if jbe is not None:
+            return "BE", 0.0, jbe
+        return None
     if js is not None or jt is not None:
         win = jt is not None and (js is None or jt < js)  # عند التزامن نعتبرها خسارة
         return ("TP", risk_usd * rr, jt) if win else ("SL", -risk_usd, js)
     return None
 
 
-def simulate(df, sigs, atr, sl_mult, rr, risk_usd, allow_sell, name, trend=None, flags=None, strat=""):
-    """مخاطرة ثابتة risk_usd لكل صفقة. الوقف = ATR × sl_mult والهدف = المخاطرة × rr."""
+def simulate(df, sigs, atr, sl_mult, rr, risk_usd, allow_sell, name, trend=None, be_r=0.0, flags=None):
+    """مخاطرة ثابتة risk_usd لكل صفقة.
+    be_r > 0: عند بلوغ السعر ربح be_r×R يُنقل الوقف إلى سعر الدخول (من الشمعة التالية)،
+    فإن عاد السعر إليه تُغلق الصفقة بالتعادل (BE) بربح 0."""
     h, l, c = df["high"].values, df["low"].values, df["close"].values
     times = df["time"]
     n = len(df)
@@ -314,10 +293,13 @@ def simulate(df, sigs, atr, sl_mult, rr, risk_usd, allow_sell, name, trend=None,
         buy = s["side"] == "BUY"
         sl = e - risk if buy else e + risk
         tp = e + risk * rr if buy else e - risk * rr
+        trig = None
+        if be_r and be_r < rr:
+            trig = e + risk * be_r if buy else e - risk * be_r
         lo_all, hi_all = l[i + 1:], h[i + 1:]
         w, res = 1500, None
         while True:  # نافذة بحث تتسع تدريجيًا (أسرع بكثير على الفريمات الصغيرة)
-            res = resolve(lo_all[:w], hi_all[:w], buy, sl, tp, risk_usd, rr)
+            res = resolve(lo_all[:w], hi_all[:w], buy, e, sl, tp, trig, risk_usd, rr)
             if res is not None or w >= lo_all.size:
                 break
             w *= 4
@@ -330,12 +312,10 @@ def simulate(df, sigs, atr, sl_mult, rr, risk_usd, allow_sell, name, trend=None,
             status, exit_time, busy = "OPEN", None, n
             move = (c[-1] - e) if buy else (e - c[-1])
             pnl = risk_usd * move / risk
-        lr_ok = True if flags is None else bool(flags["lr_buy" if buy else "lr_sell"][i])
-        out.append({"name": name, "strat": strat, "side": s["side"], "time": s["time"], "entry": e,
+        out.append({"name": name, "side": s["side"], "time": s["time"], "entry": e,
                     "sl": sl, "tp": tp, "status": status, "exit": exit_time,
                     "pnl": pnl, "fresh": i == n - 1,
-                    "ht_up": True if flags is None else bool(flags["ht"][i]),
-                    "lr_ok": lr_ok})
+                    "ht_up": True if flags is None else bool(flags["ht"][i])})
     return out
 
 
@@ -351,24 +331,22 @@ def month_stats(df):
 
 
 @st.cache_data(ttl=600, show_spinner=False)
-def compute(interval, mins, atr_sl, rr, allow_sell, ht_amp, lr_len, lr_mult, lr_cap, names):
+def compute(interval, mins, atr_sl, rr, allow_sell, be_r, ht_amp, names):
     """يحسب كل الاستراتيجيات لكل العملات بالتوازي. النتيجة تُخزَّن 10 دقائق."""
     def work(item):
         name, sym = item
         try:
             df = load_symbol(sym, interval, mins)
             atr = atr_sma(df, ATR_LEN)
-            lb, ls = linreg_flags(df, lr_len, lr_mult, lr_cap)
-            flags = {"ht": halftrend_dir(df, ht_amp) == 0, "lr_buy": lb, "lr_sell": ls}
+            flags = {"ht": halftrend_dir(df, ht_amp) == 0}
             res = {}
             for sname, (fn, _) in STRATEGIES.items():
-                res[sname] = simulate(df, fn(df), atr, atr_sl, rr, RISK_USD, allow_sell, name,
-                                      None, flags, sname)
+                res[sname] = simulate(df, fn(df), atr, atr_sl, rr, RISK_USD, allow_sell, name, None, be_r, flags)
             return name, res, df["time"].iloc[-1], None, month_stats(df)
         except Exception as e:  # noqa: BLE001
             return name, {}, None, str(e)[:120], {}
 
-    with ThreadPoolExecutor(max_workers=8) as ex:
+    with ThreadPoolExecutor(max_workers=6) as ex:
         results = list(ex.map(work, PAIRS.items()))
 
     by_strategy = {k: [] for k in STRATEGIES}
@@ -402,7 +380,7 @@ def cls(v):
 
 def summarize(trades, now):
     T = pd.DataFrame(trades)
-    r = {"T": T, "realized": 0.0, "floating": 0.0, "wins": 0, "losses": 0,
+    r = {"T": T, "realized": 0.0, "floating": 0.0, "wins": 0, "losses": 0, "be": 0,
          "monthly": {m: 0.0 for m in range(1, now.month + 1)}}
     if T.empty:
         return r
@@ -411,6 +389,7 @@ def summarize(trades, now):
     r["realized"] = float(closed["pnl"].sum())
     r["wins"] = int((closed["status"] == "TP").sum())
     r["losses"] = int((closed["status"] == "SL").sum())
+    r["be"] = int((closed["status"] == "BE").sum())
     r["floating"] = float(T[T["status"] == "OPEN"]["pnl"].sum())
     for m, v in closed.groupby(closed["exit"].dt.month)["pnl"].sum().items():
         r["monthly"][int(m)] = float(v)
@@ -557,6 +536,7 @@ def render_diagnosis(T, now, mins, rr, monthly, market):
                 continue
             n = len(g)
             w, l = int((g["status"] == "TP").sum()), int((g["status"] == "SL").sum())
+            be = int((g["status"] == "BE").sum())
             wr = w / (w + l) * 100 if (w + l) else 0.0
             mc = max_concurrent(g, step)
             day = g.groupby(g["exit"].dt.date)["pnl"].sum()
@@ -566,7 +546,7 @@ def render_diagnosis(T, now, mins, rr, monthly, market):
             coins = g.groupby("name")["pnl"].sum().sort_values()
             worst = "، ".join(f"{k} ({money(x)})" for k, x in coins.head(3).items() if x < 0) or "—"
 
-            info = [("الصفقات المغلقة", f"{n} (رابحة {w} / خاسرة {l})"),
+            info = [("الصفقات المغلقة", f"{n} (رابحة {w} / خاسرة {l} / تعادل {be})"),
                     ("نسبة النجاح", f"{wr:.1f}% (نقطة التعادل {be_wr:.1f}%)"),
                     ("أقصى صفقات مفتوحة معًا", str(mc)),
                     ("أسوأ يوم", f"{wd} ({money(wd_val)})"),
@@ -587,6 +567,8 @@ def render_diagnosis(T, now, mins, rr, monthly, market):
                 causes.append(f"تداخلت {mc} صفقات معًا، فالعملات تتحرك معًا وتتضاعف الخسارة.")
             if share >= 0.3:
                 causes.append(f"{share * 100:.0f}% من إجمالي الخسائر وقعت في يوم واحد ({wd}).")
+            if n and be / n >= 0.25:
+                causes.append(f"{be} صفقة أُغلقت بالتعادل (Breakeven) فقلّلت الأرباح.")
             if not causes:
                 causes.append("لا يظهر مؤشر واضح؛ الأرجح تذبذب عادي أو سلسلة خسائر متتالية.")
             st.markdown("**مؤشرات السبب (من بياناتك):**")
@@ -641,11 +623,27 @@ def apply_dir(trades, ht_on):
             if (t["side"] == "BUY" and t["ht_up"]) or (t["side"] == "SELL" and not t["ht_up"])]
 
 
-def apply_linreg(trades, lr_on):
-    """فلتر قناة الانحدار الخطي: يُبقي الصفقات الموافقة لاتجاه القناة وموضع السعر منها لحظة الدخول."""
-    if not lr_on:
-        return trades
-    return [t for t in trades if t["lr_ok"]]
+def render_filters(raw, now):
+    st.markdown("## ⚖️ فلتر HalfTrend: معه وبدونه")
+    base, h = halves(raw, now), halves(apply_dir(raw, True), now)
+    rows = ""
+    for label, x in (("بدون فلتر", base), ("HalfTrend", h)):
+        wr = x["w"] / (x["w"] + x["l"]) * 100 if (x["w"] + x["l"]) else 0.0
+        badge = ""
+        if x is h:
+            checks = []
+            if base["n1"]:
+                checks.append(h["h1"] > base["h1"])
+            if base["n2"]:
+                checks.append(h["h2"] > base["h2"])
+            badge = ("✅ تحسّن في النصفين" if checks and all(checks) else
+                     "❌ لم يتحسّن" if not any(checks) else "⚠️ تحسّن في نصف واحد")
+        rows += (f'<div class="mrow"><span><b>{label}</b> {badge}<br>'
+                 f'<small>{x["n"]} صفقة — نجاح {wr:.1f}% — يناير–يونيو {money(x["h1"])} / '
+                 f'يوليو–ديسمبر {money(x["h2"])}</small></span>'
+                 f'<b class="{cls(x["h1"] + x["h2"])}">{money(x["h1"] + x["h2"])}</b></div>')
+    st.markdown(rows, unsafe_allow_html=True)
+    st.caption("اعتمد الفلتر فقط إذا ظهرت ✅ في النصفين معًا. الفلتر يقلّل عدد الصفقات، فقد يحذف الرابحة مع الخاسرة.")
 
 
 def halves(trades, now):
@@ -665,54 +663,31 @@ def halves(trades, now):
     return r
 
 
-def render_filter_compare(title, label, raw, now, fn):
-    """مقارنة: بدون الفلتر مقابل مع الفلتر (نصفا السنة)."""
-    st.markdown(f"## {title}")
-    base, h = halves(raw, now), halves(fn(raw), now)
-    rows = ""
-    for lab, x in (("بدون فلتر", base), (label, h)):
-        wr = x["w"] / (x["w"] + x["l"]) * 100 if (x["w"] + x["l"]) else 0.0
-        badge = ""
-        if x is h:
-            checks = []
-            if base["n1"]:
-                checks.append(h["h1"] > base["h1"])
-            if base["n2"]:
-                checks.append(h["h2"] > base["h2"])
-            badge = ("✅ تحسّن في النصفين" if checks and all(checks) else
-                     "❌ لم يتحسّن" if not any(checks) else "⚠️ تحسّن في نصف واحد")
-        rows += (f'<div class="mrow"><span><b>{lab}</b> {badge}<br>'
-                 f'<small>{x["n"]} صفقة — نجاح {wr:.1f}% — يناير–يونيو {money(x["h1"])} / '
-                 f'يوليو–ديسمبر {money(x["h2"])}</small></span>'
-                 f'<b class="{cls(x["h1"] + x["h2"])}">{money(x["h1"] + x["h2"])}</b></div>')
-    st.markdown(rows, unsafe_allow_html=True)
-    st.caption("اعتمد الفلتر فقط إذا ظهرت ✅ في النصفين معًا. الفلتر يقلّل عدد الصفقات، فقد يحذف الرابحة مع الخاسرة.")
-
-
-def render(interval, active, by_strategy, errors, last_candle, market, lr_on):
+def render(interval, strategy, by_strategy, errors, last_candle, market):
     now = datetime.now(timezone.utc)
     mins = TIMEFRAMES[interval][1]
+    step = pd.Timedelta(minutes=mins)
 
-    raw_base = [t for k in active for t in by_strategy[k]]
+    raw_base = by_strategy[strategy]
     raw = scale_trades(raw_base, SIZE_NOTIONAL, TRADE_USD)
-    trades = apply_dir(raw, HT_ON)
-    trades = apply_linreg(trades, lr_on)
+    trades = raw
+    trades = apply_dir(trades, HT_ON)
     S = summarize(trades, now)
-    strategy = " + ".join(active) + (" + قناة الانحدار الخطي" if lr_on else "")
     size_txt = (f"رأس مال ${TRADE_USD:,.0f} لكل صفقة" if SIZE_NOTIONAL
                 else f"مخاطرة ${TRADE_USD:,.0f} لكل صفقة")
     T, monthly = S["T"], S["monthly"]
-    wins, losses = S["wins"], S["losses"]
+    wins, losses, be = S["wins"], S["losses"], S["be"]
     total = S["realized"] + S["floating"]
     cnt = wins + losses
     rate = (wins / cnt * 100) if cnt else 0.0
+    be_txt = f" &nbsp;|&nbsp; ➖ تعادل: {be}" if be else ""
 
     st.markdown(
         f"""
 <div class="month-card {'neg' if total < 0 else ''}">
   <div class="t">📅 {strategy} — أداء سنة {now.year} — فريم {interval}<br><small>{size_txt}</small></div>
   <div class="big {cls(total)}"><span class="num">{money(total)}</span></div>
-  <div class="stats">✅ رابحة: {wins} &nbsp;|&nbsp; ❌ خاسرة: {losses} &nbsp;|&nbsp;
+  <div class="stats">✅ رابحة: {wins} &nbsp;|&nbsp; ❌ خاسرة: {losses}{be_txt} &nbsp;|&nbsp;
     🎯 النسبة: <span class="num">{rate:.1f}%</span></div>
   <div class="sub">محققة: <span class="num">{money(S['realized'])}</span> &nbsp;|&nbsp;
     عائمة: <span class="num">{money(S['floating'])}</span></div>
@@ -771,40 +746,18 @@ def render(interval, active, by_strategy, errors, last_candle, market, lr_on):
             st.dataframe(o, use_container_width=True, hide_index=True)
 
     render_sizing(raw_base, now, mins)
-    render_filter_compare("⚖️ فلتر HalfTrend: معه وبدونه", "HalfTrend", raw, now,
-                          lambda x: apply_dir(x, True))
-    render_filter_compare("📈 فلتر قناة الانحدار الخطي: معه وبدونه", "قناة الانحدار", raw, now,
-                          lambda x: apply_linreg(x, True))
+    render_filters(raw, now)
     render_analysis(T, now, RR)
-    render_diagnosis(T, now, mins, RR, monthly, market)
+    render_diagnosis(T, now, TIMEFRAMES[interval][1], RR, monthly, market)
 
-
-# ───────────────────── مربعات التفعيل ─────────────────────
-st.markdown("### 🎛 تفعيل الاستراتيجيات والفلاتر")
-active = []
-for _k, (_fn, _desc) in STRATEGIES.items():
-    if st.checkbox(_k, value=True, key="on_" + _k, help=_desc):
-        active.append(_k)
-        st.caption(_desc)
-
-LR_ON = st.checkbox(
-    "📈 فلتر قناة الانحدار الخطي (Linear Regression Channel)", value=False, key="lr_on",
-    help="شراء فقط إذا كان ميل القناة صاعدًا والإغلاق فوق خطها الأوسط (بيع: العكس).")
-if LR_ON:
-    cap_txt = " — ممنوع الشراء فوق الحد العلوي" if LR_CAP else ""
-    st.caption(f"شراء فقط إذا كان ميل القناة صاعدًا والإغلاق فوق الخط الأوسط (طول {LR_LEN}، "
-               f"انحراف ×{LR_MULT:g}){cap_txt}. عدّل القيم من ⚙️ الإعدادات.")
 
 tf = st.radio("الفريم", list(TIMEFRAMES), index=list(TIMEFRAMES).index("1h"),
               format_func=lambda k: TIMEFRAMES[k][0], horizontal=True, label_visibility="collapsed")
-st.caption("ممنوع الدخول يومي الاثنين والسبت (UTC).")
+strategy = "Donchian Breakout 20"
+st.caption(STRATEGIES[strategy][1] + " — ممنوع الدخول يومي الاثنين والسبت (UTC).")
 
-if not active:
-    st.markdown('<div class="info">فعّل الاستراتيجية من المربع أعلاه.</div>', unsafe_allow_html=True)
-else:
-    with st.spinner("جاري جلب البيانات... (أول تشغيل قد يستغرق دقيقة، وبعدها يصبح سريعًا)"):
-        by_strategy, errors, last_candle, market = compute(
-            tf, TIMEFRAMES[tf][1], ATR_SL, RR, ALLOW_SELL, HT_AMP, LR_LEN, LR_MULT, LR_CAP,
-            tuple(STRATEGIES))
+with st.spinner("جاري جلب البيانات... (أول تشغيل قد يستغرق دقيقة، وبعدها يصبح سريعًا)"):
+    by_strategy, errors, last_candle, market = compute(
+        tf, TIMEFRAMES[tf][1], ATR_SL, RR, ALLOW_SELL, BE_TRIGGER, HT_AMP, tuple(STRATEGIES))
 
-    render(tf, active, by_strategy, errors, last_candle, market, LR_ON)
+render(tf, strategy, by_strategy, errors, last_candle, market)
