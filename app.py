@@ -24,12 +24,9 @@ TIMEFRAMES = {
     "1h": ("⏱ 1 ساعة", 60), "4h": ("⏱ 4 ساعات", 240),
 }
 
-ALL_PAIRS = {
-    "Ethereum": "ETHUSDT", "NEAR": "NEARUSDT", "Injective": "INJUSDT",
-    "Chainlink": "LINKUSDT", "Hedera": "HBARUSDT",
+PAIRS = {
+    "NEAR": "NEARUSDT", "Injective": "INJUSDT", "Chainlink": "LINKUSDT",
 }
-DEFAULT_COINS = {"Ethereum": False, "NEAR": True, "Injective": True,
-                 "Chainlink": True, "Hedera": False}
 BASES = ["https://data-api.binance.vision", "https://api.binance.com"]
 AR_MONTHS = ["يناير", "فبراير", "مارس", "أبريل", "مايو", "يونيو",
              "يوليو", "أغسطس", "سبتمبر", "أكتوبر", "نوفمبر", "ديسمبر"]
@@ -103,16 +100,16 @@ RR = setting("R : R :", "rr", 10.0, min_value=0.1, max_value=30.0, step=0.1, for
 HT_ON = setting_bool("فلتر HalfTrend: شراء فقط إذا كان HalfTrend صاعدًا", "ht_on", True)
 HT_AMP = int(setting("Amplitude لـ HalfTrend:", "ht_amp", 2, min_value=1, max_value=50, step=1))
 
+# ── إعدادات Donchian ──
 if show:
-    st.markdown("**العملات:**")
-PAIRS = {name: sym for name, sym in ALL_PAIRS.items()
-         if setting_bool(f"🪙 {name}", f"coin_{name}", DEFAULT_COINS[name])}
+    st.markdown("**إعدادات Donchian:**")
+DON_N = int(setting("فترة Donchian (عدد الشموع):", "don_n", 20, min_value=2, max_value=200, step=1))
+CONF_ON = setting_bool("تأكيد الاختراق: شمعة ثانية تغلق فوق المستوى", "conf_on", False)
 
 # ثوابت معطّلة (حُذفت من الواجهة)
 ALLOW_SELL = False
 ADX_ON, ADX_MIN = False, 25.0
 MA_ON = False
-CONF_ON = False
 VOL_ON, VOL_MULT = False, 1.5
 TRAIL_ON, TRAIL_X = False, 1.0
 
@@ -265,8 +262,8 @@ def strat_donchian(df, n=20, confirm=False):
 
 
 STRATEGIES = {
-    "Donchian Breakout 20": (strat_donchian,
-                             "شراء عند إغلاق فوق أعلى قمة لآخر 20 شمعة (اختراق)، وبيع عند الإغلاق تحت أدنى قاع."),
+    "Donchian Breakout": (strat_donchian,
+                          "شراء عند إغلاق فوق أعلى قمة لآخر {n} شمعة (اختراق)، وبيع عند الإغلاق تحت أدنى قاع."),
 }
 
 
@@ -377,7 +374,7 @@ def month_stats(df):
 
 @st.cache_data(ttl=600, show_spinner=False)
 def compute(interval, mins, atr_sl, rr, allow_sell, ht_amp, names,
-            adx_on, adx_min, ma_on, conf_on, vol_on, vol_mult, trail_on, trail_x, coins):
+            adx_on, adx_min, ma_on, conf_on, vol_on, vol_mult, trail_on, trail_x, don_n):
     """يحسب كل الاستراتيجيات لكل العملات بالتوازي. النتيجة تُخزَّن 10 دقائق."""
     opts = {"adx_on": adx_on, "adx_min": adx_min, "ma_on": ma_on, "vol_on": vol_on,
             "vol_mult": vol_mult, "trail_on": trail_on, "trail_x": trail_x}
@@ -394,14 +391,14 @@ def compute(interval, mins, atr_sl, rr, allow_sell, ht_amp, names,
                      "volr": df["vol"].values / vavg}
             res = {}
             for sname, (fn, _) in STRATEGIES.items():
-                res[sname] = simulate(df, fn(df, confirm=conf_on), atr, atr_sl, rr, RISK_USD,
+                res[sname] = simulate(df, fn(df, n=don_n, confirm=conf_on), atr, atr_sl, rr, RISK_USD,
                                       allow_sell, name, None, flags, opts)
             return name, res, df["time"].iloc[-1], None, month_stats(df)
         except Exception as e:  # noqa: BLE001
             return name, {}, None, str(e)[:120], {}
 
     with ThreadPoolExecutor(max_workers=6) as ex:
-        results = list(ex.map(work, [(n, ALL_PAIRS[n]) for n in coins]))
+        results = list(ex.map(work, PAIRS.items()))
 
     by_strategy = {k: [] for k in STRATEGIES}
     errors, last_candle, market = [], None, {}
@@ -800,16 +797,12 @@ def render(interval, strategy, by_strategy, errors, last_candle, market):
 
 tf = st.radio("الفريم", list(TIMEFRAMES), index=list(TIMEFRAMES).index("1h"),
               format_func=lambda k: TIMEFRAMES[k][0], horizontal=True, label_visibility="collapsed")
-strategy = "Donchian Breakout 20"
-st.caption(STRATEGIES[strategy][1] + " — ممنوع الدخول يومي الاثنين والسبت (UTC).")
-
-if not PAIRS:
-    st.markdown('<div class="warn">اختر عملة واحدة على الأقل من ⚙️ الإعدادات.</div>', unsafe_allow_html=True)
-    st.stop()
+strategy = "Donchian Breakout"
+st.caption(STRATEGIES[strategy][1].format(n=DON_N) + " — ممنوع الدخول يومي الاثنين والسبت (UTC).")
 
 with st.spinner("جاري جلب البيانات... (أول تشغيل قد يستغرق دقيقة، وبعدها يصبح سريعًا)"):
     by_strategy, errors, last_candle, market = compute(
         tf, TIMEFRAMES[tf][1], ATR_SL, RR, ALLOW_SELL, HT_AMP, tuple(STRATEGIES),
-        ADX_ON, ADX_MIN, MA_ON, CONF_ON, VOL_ON, VOL_MULT, TRAIL_ON, TRAIL_X, tuple(PAIRS))
+        ADX_ON, ADX_MIN, MA_ON, CONF_ON, VOL_ON, VOL_MULT, TRAIL_ON, TRAIL_X, DON_N)
 
 render(tf, strategy, by_strategy, errors, last_candle, market)
