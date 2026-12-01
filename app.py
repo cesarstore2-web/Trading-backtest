@@ -24,14 +24,12 @@ TIMEFRAMES = {
     "1h": ("⏱ 1 ساعة", 60), "4h": ("⏱ 4 ساعات", 240),
 }
 
-# العملات الحلال المعتمدة (24 عملة) — أضف أو احذف من هنا فقط
+# العملات الحلال المعتمدة (13 عملة بعد حذف الخاسرة) — أضف أو احذف من هنا فقط
 PAIRS = {
-    "Bitcoin": "BTCUSDT", "Ethereum": "ETHUSDT", "Solana": "SOLUSDT", "Cardano": "ADAUSDT",
-    "Avalanche": "AVAXUSDT", "Polkadot": "DOTUSDT", "Chainlink": "LINKUSDT", "Cosmos": "ATOMUSDT",
-    "NEAR": "NEARUSDT", "Algorand": "ALGOUSDT", "Stellar": "XLMUSDT", "VeChain": "VETUSDT",
-    "Hedera": "HBARUSDT", "Filecoin": "FILUSDT", "ICP": "ICPUSDT", "Aptos": "APTUSDT",
-    "Arbitrum": "ARBUSDT", "Optimism": "OPUSDT", "Render": "RENDERUSDT", "The Graph": "GRTUSDT",
-    "Celestia": "TIAUSDT", "Sui": "SUIUSDT", "Injective": "INJUSDT", "Sei": "SEIUSDT",
+    "Bitcoin": "BTCUSDT", "Ethereum": "ETHUSDT", "Solana": "SOLUSDT", "Avalanche": "AVAXUSDT",
+    "Chainlink": "LINKUSDT", "NEAR": "NEARUSDT", "VeChain": "VETUSDT", "Hedera": "HBARUSDT",
+    "Arbitrum": "ARBUSDT", "The Graph": "GRTUSDT", "Celestia": "TIAUSDT", "Injective": "INJUSDT",
+    "Sei": "SEIUSDT",
 }
 BASES = ["https://data-api.binance.vision", "https://api.binance.com"]
 AR_MONTHS = ["يناير", "فبراير", "مارس", "أبريل", "مايو", "يونيو",
