@@ -106,13 +106,16 @@ if show:
 DON_N = int(setting("فترة Donchian (عدد الشموع):", "don_n", 20, min_value=2, max_value=200, step=1))
 CONF_ON = setting_bool("تأكيد الاختراق: شمعة ثانية تغلق فوق المستوى", "conf_on", False)
 
-# ── فلاتر التقاطع (ظاهرة دائمًا) ──
-st.markdown("**فلاتر التقاطع (شراء فقط إذا كان السريع فوق البطيء):**")
-_c1, _c2 = st.columns(2)
-F_E2H = _c1.checkbox("EMA2 تقاطع WMA20 — 1H", value=False, key="f_e2h")
-F_E2D = _c2.checkbox("EMA2 تقاطع WMA20 — 1D", value=False, key="f_e2d")
-F_E4H = _c1.checkbox("EMA4 تقاطع EMA24 — 1H", value=False, key="f_e4h")
-F_E4D = _c2.checkbox("EMA4 تقاطع EMA24 — 1D", value=False, key="f_e4d")
+# ── الاستراتيجيات (مربعات ظاهرة دائمًا) ──
+st.markdown("**الاستراتيجيات (فعّل واحدة أو أكثر):**")
+STRAT_NAMES = ["Donchian Breakout", "EMA2 × WMA20 — 1H", "EMA2 × WMA20 — 1D",
+               "EMA4 × EMA24 — 1H", "EMA4 × EMA24 — 1D"]
+_cols = st.columns(2)
+SELECTED = tuple(k for j, k in enumerate(STRAT_NAMES)
+                 if _cols[j % 2].checkbox(k, value=(j == 0), key=f"s_{j}"))
+if not SELECTED:
+    st.markdown('<div class="info">فعّل استراتيجية واحدة على الأقل.</div>', unsafe_allow_html=True)
+    st.stop()
 
 # ثوابت معطّلة (حُذفت من الواجهة)
 ALLOW_SELL = False
@@ -201,17 +204,25 @@ def wma(s, n):
     return s.rolling(n).apply(lambda x: np.dot(x, w) / w.sum(), raw=True)
 
 
-def htf_state(df, sym, interval, mins, fast, slow, kind):
-    """True حيث المتوسط السريع فوق البطيء على فريم أعلى (آخر شمعة مغلقة فقط، بدون نظر للمستقبل)."""
-    h = load_symbol(sym, interval, mins, warm_days=90)
+def strat_htf_cross(df, sym, interval, mins, fast, slow, kind):
+    """إشارة شراء عند تقاطع صاعد (وبيع عند تقاطع هابط) على فريم 1H/1D.
+    الدخول عند إغلاق أول شمعة من الفريم الحالي تُغلق عند/بعد إغلاق شمعة التقاطع (بدون نظر للمستقبل)."""
+    h = load_symbol(sym, interval, mins, warm_days=16 if interval == "1h" else 90)
     f = ema(h["close"], fast)
-    s = ema(h["close"], slow) if kind == "ema" else wma(h["close"], slow)
-    st_ = pd.DataFrame({"avail": h["time"] + pd.Timedelta(minutes=mins),
-                        "up": ((f > s) & s.notna()).values})
+    sl_ = ema(h["close"], slow) if kind == "ema" else wma(h["close"], slow)
+    up = ((f > sl_) & (f.shift(1) <= sl_.shift(1))).values
+    dn = ((f < sl_) & (f.shift(1) >= sl_.shift(1))).values
+    avail = (h["time"] + pd.Timedelta(minutes=mins)).values
     step = df["time"].iloc[1] - df["time"].iloc[0]
-    left = pd.DataFrame({"t": df["time"] + step})
-    m = pd.merge_asof(left, st_, left_on="t", right_on="avail", direction="backward")
-    return m["up"].fillna(False).astype(bool).values
+    base_close = (df["time"] + step).values
+    n = len(df)
+    out = []
+    for mask in (up, dn):
+        idx = np.unique(np.searchsorted(base_close, avail[mask], side="left"))
+        m = np.zeros(n, bool)
+        m[idx[idx < n]] = True
+        out.append(m)
+    return to_signals(df, out[0], out[1])
 
 
 def halftrend_dir(df, amp=2):
@@ -288,9 +299,18 @@ def strat_donchian(df, n=20, confirm=False):
     return to_signals(df, buy, sell)
 
 
+_CROSS_DESC = "شراء عند تقاطع {a} صاعدًا (إغلاق شمعة {tf})، وبيع عند التقاطع الهابط."
 STRATEGIES = {
-    "Donchian Breakout": (strat_donchian,
+    "Donchian Breakout": (lambda df, sym, n, c: strat_donchian(df, n, c),
                           "شراء عند إغلاق فوق أعلى قمة لآخر {n} شمعة (اختراق)، وبيع عند الإغلاق تحت أدنى قاع."),
+    "EMA2 × WMA20 — 1H": (lambda df, sym, n, c: strat_htf_cross(df, sym, "1h", 60, 2, 20, "wma"),
+                          _CROSS_DESC.format(a="EMA2 فوق WMA20", tf="1H")),
+    "EMA2 × WMA20 — 1D": (lambda df, sym, n, c: strat_htf_cross(df, sym, "1d", 1440, 2, 20, "wma"),
+                          _CROSS_DESC.format(a="EMA2 فوق WMA20", tf="1D")),
+    "EMA4 × EMA24 — 1H": (lambda df, sym, n, c: strat_htf_cross(df, sym, "1h", 60, 4, 24, "ema"),
+                          _CROSS_DESC.format(a="EMA4 فوق EMA24", tf="1H")),
+    "EMA4 × EMA24 — 1D": (lambda df, sym, n, c: strat_htf_cross(df, sym, "1d", 1440, 4, 24, "ema"),
+                          _CROSS_DESC.format(a="EMA4 فوق EMA24", tf="1D")),
 }
 
 
@@ -356,16 +376,6 @@ def simulate(df, sigs, atr, sl_mult, rr, risk_usd, allow_sell, name, trend=None,
                 continue
             if opts["vol_on"] and not flags["volr"][i] >= opts["vol_mult"]:
                 continue
-            # فلاتر التقاطع: شراء فقط إذا كان السريع فوق البطيء (والبيع بالعكس)
-            ok = True
-            for k in ("e2h", "e2d", "e4h", "e4d"):
-                if opts.get(k):
-                    up = bool(flags[k][i])
-                    if (s["side"] == "BUY") != up:
-                        ok = False
-                        break
-            if not ok:
-                continue
         risk = atr.iloc[i] * sl_mult
         if not np.isfinite(risk) or risk <= 0:
             continue
@@ -411,12 +421,10 @@ def month_stats(df):
 
 @st.cache_data(ttl=600, show_spinner=False)
 def compute(interval, mins, atr_sl, rr, allow_sell, ht_amp, names,
-            adx_on, adx_min, ma_on, conf_on, vol_on, vol_mult, trail_on, trail_x, don_n,
-            e2h, e2d, e4h, e4d):
+            adx_on, adx_min, ma_on, conf_on, vol_on, vol_mult, trail_on, trail_x, don_n):
     """يحسب كل الاستراتيجيات لكل العملات بالتوازي. النتيجة تُخزَّن 10 دقائق."""
     opts = {"adx_on": adx_on, "adx_min": adx_min, "ma_on": ma_on, "vol_on": vol_on,
-            "vol_mult": vol_mult, "trail_on": trail_on, "trail_x": trail_x,
-            "e2h": e2h, "e2d": e2d, "e4h": e4h, "e4d": e4d}
+            "vol_mult": vol_mult, "trail_on": trail_on, "trail_x": trail_x}
 
     def work(item):
         name, sym = item
@@ -428,18 +436,14 @@ def compute(interval, mins, atr_sl, rr, allow_sell, ht_amp, names,
                      "adx": adx_wilder(df),
                      "sma": df["close"].rolling(200).mean().values,
                      "volr": df["vol"].values / vavg}
-            if e2h:
-                flags["e2h"] = htf_state(df, sym, "1h", 60, 2, 20, "wma")
-            if e2d:
-                flags["e2d"] = htf_state(df, sym, "1d", 1440, 2, 20, "wma")
-            if e4h:
-                flags["e4h"] = htf_state(df, sym, "1h", 60, 4, 24, "ema")
-            if e4d:
-                flags["e4d"] = htf_state(df, sym, "1d", 1440, 4, 24, "ema")
             res = {}
-            for sname, (fn, _) in STRATEGIES.items():
-                res[sname] = simulate(df, fn(df, n=don_n, confirm=conf_on), atr, atr_sl, rr, RISK_USD,
-                                      allow_sell, name, None, flags, opts)
+            for sname in names:
+                fn = STRATEGIES[sname][0]
+                tr = simulate(df, fn(df, sym, don_n, conf_on), atr, atr_sl, rr, RISK_USD,
+                              allow_sell, name, None, flags, opts)
+                for t in tr:
+                    t["strat"] = sname
+                res[sname] = tr
             return name, res, df["time"].iloc[-1], None, month_stats(df)
         except Exception as e:  # noqa: BLE001
             return name, {}, None, str(e)[:120], {}
@@ -447,7 +451,7 @@ def compute(interval, mins, atr_sl, rr, allow_sell, ht_amp, names,
     with ThreadPoolExecutor(max_workers=6) as ex:
         results = list(ex.map(work, PAIRS.items()))
 
-    by_strategy = {k: [] for k in STRATEGIES}
+    by_strategy = {k: [] for k in names}
     errors, last_candle, market = [], None, {}
     for name, res, t, err, mm in results:
         market[name] = mm
@@ -757,11 +761,31 @@ def render_filters(raw, now):
     st.caption("اعتمد الفلتر فقط إذا ظهرت ✅ في النصفين معًا. الفلتر يقلّل عدد الصفقات، فقد يحذف الرابحة مع الخاسرة.")
 
 
+def render_compare(by_strategy, now):
+    st.markdown("## 🧪 مقارنة الاستراتيجيات المفعّلة")
+    rows = ""
+    for k, tr in by_strategy.items():
+        S = summarize(apply_dir(scale_trades(tr, SIZE_NOTIONAL, TRADE_USD), HT_ON), now)
+        tot, cnt = S["realized"] + S["floating"], S["wins"] + S["losses"]
+        wr = S["wins"] / cnt * 100 if cnt else 0.0
+        rows += (f'<div class="mrow"><span><b>{k}</b><br><small>{cnt} صفقة مغلقة — نجاح {wr:.1f}% — '
+                 f'محققة {money(S["realized"])} / عائمة {money(S["floating"])}</small></span>'
+                 f'<b class="{cls(tot)}">{money(tot)}</b></div>')
+    st.markdown(rows, unsafe_allow_html=True)
+    st.caption("الإجمالي أعلاه يدمج الاستراتيجيات المفعّلة مع إزالة الصفقات المتطابقة (نفس العملة والوقت).")
+
+
 def render(interval, strategy, by_strategy, errors, last_candle, market):
     now = datetime.now(timezone.utc)
     mins = TIMEFRAMES[interval][1]
 
-    raw_base = by_strategy[strategy]
+    seen, raw_base = set(), []
+    for _tr in by_strategy.values():  # دمج الاستراتيجيات المفعّلة وإزالة التكرار (نفس العملة/الوقت/الجهة)
+        for t in _tr:
+            key = (t["name"], t["time"], t["side"])
+            if key not in seen:
+                seen.add(key)
+                raw_base.append(t)
     raw = scale_trades(raw_base, SIZE_NOTIONAL, TRADE_USD)
     trades = apply_dir(raw, HT_ON)
     S = summarize(trades, now)
@@ -836,6 +860,7 @@ def render(interval, strategy, by_strategy, errors, last_candle, market):
             o["pnl"] = o["pnl"].round(2)
             st.dataframe(o, use_container_width=True, hide_index=True)
 
+    render_compare(by_strategy, now)
     render_sizing(raw_base, now, mins)
     render_filters(raw, now)
     render_analysis(T, now, RR)
@@ -844,13 +869,14 @@ def render(interval, strategy, by_strategy, errors, last_candle, market):
 
 tf = st.radio("الفريم", list(TIMEFRAMES), index=list(TIMEFRAMES).index("1h"),
               format_func=lambda k: TIMEFRAMES[k][0], horizontal=True, label_visibility="collapsed")
-strategy = "Donchian Breakout"
-st.caption(STRATEGIES[strategy][1].format(n=DON_N) + " — ممنوع الدخول يومي الاثنين والسبت (UTC).")
+strategy = SELECTED[0] if len(SELECTED) == 1 else f"{len(SELECTED)} استراتيجيات"
+for _k in SELECTED:
+    st.caption(f"{_k}: " + STRATEGIES[_k][1].format(n=DON_N))
+st.caption("ممنوع الدخول يومي الاثنين والسبت (UTC).")
 
 with st.spinner("جاري جلب البيانات... (أول تشغيل قد يستغرق دقيقة، وبعدها يصبح سريعًا)"):
     by_strategy, errors, last_candle, market = compute(
-        tf, TIMEFRAMES[tf][1], ATR_SL, RR, ALLOW_SELL, HT_AMP, tuple(STRATEGIES),
-        ADX_ON, ADX_MIN, MA_ON, CONF_ON, VOL_ON, VOL_MULT, TRAIL_ON, TRAIL_X, DON_N,
-        F_E2H, F_E2D, F_E4H, F_E4D)
+        tf, TIMEFRAMES[tf][1], ATR_SL, RR, ALLOW_SELL, HT_AMP, SELECTED,
+        ADX_ON, ADX_MIN, MA_ON, CONF_ON, VOL_ON, VOL_MULT, TRAIL_ON, TRAIL_X, DON_N)
 
 render(tf, strategy, by_strategy, errors, last_candle, market)
