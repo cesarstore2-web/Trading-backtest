@@ -24,9 +24,9 @@ TIMEFRAMES = {
     "1h": ("⏱ 1 ساعة", 60), "4h": ("⏱ 4 ساعات", 240),
 }
 
-# العملات الحلال المعتمدة (12 عملة بعد حذف الخاسرة) — أضف أو احذف من هنا فقط
+# العملات الحلال المعتمدة (13 عملة بعد حذف الخاسرة) — أضف أو احذف من هنا فقط
 PAIRS = {
-    "Bitcoin": "BTCUSDT", "Ethereum": "ETHUSDT", "Solana": "SOLUSDT",
+    "Bitcoin": "BTCUSDT", "Ethereum": "ETHUSDT", "Solana": "SOLUSDT", "Avalanche": "AVAXUSDT",
     "Chainlink": "LINKUSDT", "NEAR": "NEARUSDT", "VeChain": "VETUSDT", "Hedera": "HBARUSDT",
     "Arbitrum": "ARBUSDT", "The Graph": "GRTUSDT", "Celestia": "TIAUSDT", "Injective": "INJUSDT",
     "Sei": "SEIUSDT",
@@ -104,8 +104,11 @@ RR = setting("R : R :", "rr", 6.8, min_value=0.1, max_value=10.0, step=0.1, form
 ALLOW_SELL = setting_bool("تفعيل صفقات SELL (بيع على المكشوف)", "allow_sell", False)
 HT_ON = setting_bool("فلتر HalfTrend: شراء فقط إذا كان HalfTrend صاعدًا", "ht_on", True)
 HT_AMP = int(setting("Amplitude لـ HalfTrend:", "ht_amp", 2, min_value=1, max_value=50, step=1))
-ST_LEN = int(setting("Supertrend — ATR Length:", "st_len", 10, min_value=1, max_value=100, step=1))
-ST_MULT = setting("Supertrend — Factor:", "st_mult", 1.0, min_value=0.1, max_value=10.0, step=0.1, format="%.1f")
+LR_LEN = int(setting("قناة الانحدار الخطي — الطول (عدد الشموع):", "lr_len", 100,
+                     min_value=10, max_value=1000, step=10))
+LR_MULT = setting("قناة الانحدار الخطي — مضاعف الانحراف المعياري:", "lr_mult", 2.0,
+                  min_value=0.5, max_value=5.0, step=0.1, format="%.1f")
+LR_CAP = setting_bool("قناة الانحدار الخطي: منع الشراء فوق الحد العلوي للقناة", "lr_cap", False)
 SIZE_NOTIONAL = True   # المبلغ = رأس المال المستثمر في الصفقة (مخفي)
 TRADE_USD = 100.0      # المبلغ لكل صفقة بالدولار (مخفي)
 
@@ -205,42 +208,34 @@ def halftrend_dir(df, amp=2):
     return trend
 
 
-def ema1h_flags(df, df1, mins, length=20):
-    """متوسط EMA(length) على فريم 1H. لكل شمعة دخول نستخدم آخر شمعة 1H مغلقة لحظة الإغلاق (بلا نظر للمستقبل).
-    شراء: الإغلاق فوق EMA، بيع: تحته."""
-    e1 = ema(df1["close"], length).values
-    t1 = df1["time"].values
-    tq = df["time"].values + np.timedelta64(int(mins), "m") - np.timedelta64(60, "m")
-    idx = np.searchsorted(t1, tq, side="right") - 1
-    ev = np.where(idx >= 0, e1[np.clip(idx, 0, None)], np.nan)
-    c = df["close"].values
+def linreg_flags(df, length, mult, cap):
+    """قناة الانحدار الخطي (Linear Regression Channel) محسوبة متحركة على الإغلاق.
+    الخط الأوسط = قيمة الانحدار الخطي عند الشمعة الحالية، والحدّان = ± mult × الانحراف المعياري للبواقي.
+    شراء: ميل القناة صاعد والإغلاق فوق الخط الأوسط (وإن فُعّل cap: وليس فوق الحد العلوي).
+    بيع: العكس."""
+    y = df["close"].values.astype(float)
+    n, L = len(y), int(length)
+    none = np.zeros(n, bool)
+    if L < 5 or n <= L:
+        return none, none.copy()
+    x = np.arange(L, dtype=float)
+    sxy = np.full(n, np.nan)
+    sxy[L - 1:] = np.convolve(y, x[::-1], mode="valid")  # Σ k·y لكل نافذة
+    s = pd.Series(y)
+    mean_y = s.rolling(L).mean().values
+    var_y = (s ** 2).rolling(L).mean().values - mean_y ** 2
+    mean_x, var_x = (L - 1) / 2, (L * L - 1) / 12
+    slope = (sxy / L - mean_x * mean_y) / var_x
+    mid = mean_y + slope * mean_x
+    std = np.sqrt(np.maximum(var_y - slope ** 2 * var_x, 0.0))
+    upper, lower = mid + mult * std, mid - mult * std
     with np.errstate(invalid="ignore"):
-        return c > ev, c < ev
-
-
-def supertrend_dir(df, n=10, mult=1.0):
-    """Supertrend (TradingView): ATR بطريقة RMA. 1 = صاعد، -1 = هابط."""
-    h, l, c = df["high"], df["low"], df["close"]
-    pc = c.shift(1)
-    tr = pd.concat([h - l, (h - pc).abs(), (l - pc).abs()], axis=1).max(axis=1)
-    atr = tr.ewm(alpha=1 / n, adjust=False).mean().values
-    hl2 = ((h + l) / 2).values
-    cv = c.values
-    m = len(cv)
-    up, dn = hl2 - mult * atr, hl2 + mult * atr
-    trend = np.ones(m, int)
-    for i in range(1, m):
-        if cv[i - 1] > up[i - 1]:
-            up[i] = max(up[i], up[i - 1])
-        if cv[i - 1] < dn[i - 1]:
-            dn[i] = min(dn[i], dn[i - 1])
-        t = trend[i - 1]
-        if t == -1 and cv[i] > dn[i - 1]:
-            t = 1
-        elif t == 1 and cv[i] < up[i - 1]:
-            t = -1
-        trend[i] = t
-    return trend
+        buy = (slope > 0) & (y > mid)
+        sell = (slope < 0) & (y < mid)
+        if cap:
+            buy &= y <= upper
+            sell &= y >= lower
+    return buy, sell
 
 
 def atr_sma(df, n):
@@ -335,13 +330,12 @@ def simulate(df, sigs, atr, sl_mult, rr, risk_usd, allow_sell, name, trend=None,
             status, exit_time, busy = "OPEN", None, n
             move = (c[-1] - e) if buy else (e - c[-1])
             pnl = risk_usd * move / risk
-        ema_ok = True if flags is None else bool(flags["ema_buy" if buy else "ema_sell"][i])
-        st_ok = True if flags is None else bool(flags["st"][i] == (1 if buy else -1))
+        lr_ok = True if flags is None else bool(flags["lr_buy" if buy else "lr_sell"][i])
         out.append({"name": name, "strat": strat, "side": s["side"], "time": s["time"], "entry": e,
                     "sl": sl, "tp": tp, "status": status, "exit": exit_time,
                     "pnl": pnl, "fresh": i == n - 1,
                     "ht_up": True if flags is None else bool(flags["ht"][i]),
-                    "ema_ok": ema_ok, "st_ok": st_ok})
+                    "lr_ok": lr_ok})
     return out
 
 
@@ -357,17 +351,15 @@ def month_stats(df):
 
 
 @st.cache_data(ttl=600, show_spinner=False)
-def compute(interval, mins, atr_sl, rr, allow_sell, ht_amp, st_len, st_mult, names):
+def compute(interval, mins, atr_sl, rr, allow_sell, ht_amp, lr_len, lr_mult, lr_cap, names):
     """يحسب كل الاستراتيجيات لكل العملات بالتوازي. النتيجة تُخزَّن 10 دقائق."""
     def work(item):
         name, sym = item
         try:
             df = load_symbol(sym, interval, mins)
             atr = atr_sma(df, ATR_LEN)
-            df1 = df if interval == "1h" else load_symbol(sym, "1h", 60)
-            eb, es = ema1h_flags(df, df1, mins, 20)
-            flags = {"ht": halftrend_dir(df, ht_amp) == 0, "ema_buy": eb, "ema_sell": es,
-                     "st": supertrend_dir(df, st_len, st_mult)}
+            lb, ls = linreg_flags(df, lr_len, lr_mult, lr_cap)
+            flags = {"ht": halftrend_dir(df, ht_amp) == 0, "lr_buy": lb, "lr_sell": ls}
             res = {}
             for sname, (fn, _) in STRATEGIES.items():
                 res[sname] = simulate(df, fn(df), atr, atr_sl, rr, RISK_USD, allow_sell, name,
@@ -408,30 +400,20 @@ def cls(v):
     return "pos" if v > 0.005 else "neg-t" if v < -0.005 else "zero"
 
 
-def closed_this_year(T, year):
-    """الصفقات المغلقة في السنة الحالية. تحوّل عمود exit إلى datetime دائمًا،
-    فلا يحدث خطأ .dt عندما تكون كل الصفقات مفتوحة أو القائمة فارغة."""
-    if T.empty:
-        return T
-    c = T[T["status"] != "OPEN"].copy()
-    c["exit"] = pd.to_datetime(c["exit"], utc=True)
-    return c[c["exit"].dt.year == year]
-
-
 def summarize(trades, now):
     T = pd.DataFrame(trades)
     r = {"T": T, "realized": 0.0, "floating": 0.0, "wins": 0, "losses": 0,
          "monthly": {m: 0.0 for m in range(1, now.month + 1)}}
     if T.empty:
         return r
-    closed = closed_this_year(T, now.year)
+    closed = T[T["status"] != "OPEN"]
+    closed = closed[closed["exit"].dt.year == now.year]
     r["realized"] = float(closed["pnl"].sum())
     r["wins"] = int((closed["status"] == "TP").sum())
     r["losses"] = int((closed["status"] == "SL").sum())
     r["floating"] = float(T[T["status"] == "OPEN"]["pnl"].sum())
-    if not closed.empty:
-        for m, v in closed.groupby(closed["exit"].dt.month)["pnl"].sum().items():
-            r["monthly"][int(m)] = float(v)
+    for m, v in closed.groupby(closed["exit"].dt.month)["pnl"].sum().items():
+        r["monthly"][int(m)] = float(v)
     r["monthly"][now.month] += r["floating"]  # العائمة تُحسب في الشهر الحالي
     return r
 
@@ -469,7 +451,8 @@ def render_analysis(T, now, rr):
     if T.empty:
         st.markdown('<div class="info">لا توجد صفقات كافية للتحليل.</div>', unsafe_allow_html=True)
         return
-    cl = closed_this_year(T, now.year).copy()
+    cl = T[T["status"] != "OPEN"]
+    cl = cl[cl["exit"].dt.year == now.year].copy()
     if cl.empty:
         st.markdown('<div class="info">لا توجد صفقات مغلقة بعد.</div>', unsafe_allow_html=True)
         return
@@ -528,10 +511,11 @@ def max_concurrent(g, step):
 
 def render_diagnosis(T, now, mins, rr, monthly, market):
     st.markdown("## 🔍 تشخيص الأشهر الخاسرة")
-    cl = closed_this_year(T, now.year).copy()
+    cl = T[T["status"] != "OPEN"] if not T.empty else T
     if cl.empty:
         st.markdown('<div class="info">لا توجد صفقات مغلقة للتشخيص.</div>', unsafe_allow_html=True)
         return
+    cl = cl[cl["exit"].dt.year == now.year].copy()
     cl["m"] = cl["exit"].dt.month
     step, be_wr = pd.Timedelta(minutes=mins), 100 / (1 + rr)
     ref = market.get("Bitcoin") or (next((v for v in market.values() if v), {}))
@@ -624,7 +608,8 @@ def scale_trades(trades, notional, amount):
 def render_sizing(base_trades, now, mins):
     st.markdown("## 📐 صافي الربح حسب المبلغ المستثمر في كل صفقة")
     T = pd.DataFrame(base_trades)
-    c = closed_this_year(T, now.year)
+    c = T[T["status"] != "OPEN"] if not T.empty else T
+    c = c[c["exit"].dt.year == now.year] if not c.empty else c
     if c.empty:
         st.markdown('<div class="info">لا توجد صفقات مغلقة بعد.</div>', unsafe_allow_html=True)
         return
@@ -656,18 +641,11 @@ def apply_dir(trades, ht_on):
             if (t["side"] == "BUY" and t["ht_up"]) or (t["side"] == "SELL" and not t["ht_up"])]
 
 
-def apply_ema(trades, on):
-    """فلتر EMA20 على 1H: شراء فقط فوق المتوسط، وبيع فقط تحته."""
-    if not on:
+def apply_linreg(trades, lr_on):
+    """فلتر قناة الانحدار الخطي: يُبقي الصفقات الموافقة لاتجاه القناة وموضع السعر منها لحظة الدخول."""
+    if not lr_on:
         return trades
-    return [t for t in trades if t["ema_ok"]]
-
-
-def apply_st(trades, on):
-    """فلتر Supertrend: شراء فقط إذا كان صاعدًا، وبيع فقط إذا كان هابطًا."""
-    if not on:
-        return trades
-    return [t for t in trades if t["st_ok"]]
+    return [t for t in trades if t["lr_ok"]]
 
 
 def halves(trades, now):
@@ -676,9 +654,8 @@ def halves(trades, now):
     r = {"n": 0, "w": 0, "l": 0, "h1": 0.0, "h2": 0.0, "n1": 0, "n2": 0}
     if T.empty:
         return r
-    c = closed_this_year(T, now.year)
-    if c.empty:
-        return r
+    c = T[T["status"] != "OPEN"]
+    c = c[c["exit"].dt.year == now.year]
     for half, mask in ((1, c["exit"].dt.month <= 6), (2, c["exit"].dt.month > 6)):
         g = c[mask]
         r[f"h{half}"] = float(g["pnl"].sum())
@@ -712,18 +689,16 @@ def render_filter_compare(title, label, raw, now, fn):
     st.caption("اعتمد الفلتر فقط إذا ظهرت ✅ في النصفين معًا. الفلتر يقلّل عدد الصفقات، فقد يحذف الرابحة مع الخاسرة.")
 
 
-def render(interval, active, by_strategy, errors, last_candle, market, ema_on, st_on):
+def render(interval, active, by_strategy, errors, last_candle, market, lr_on):
     now = datetime.now(timezone.utc)
     mins = TIMEFRAMES[interval][1]
 
     raw_base = [t for k in active for t in by_strategy[k]]
     raw = scale_trades(raw_base, SIZE_NOTIONAL, TRADE_USD)
     trades = apply_dir(raw, HT_ON)
-    trades = apply_ema(trades, ema_on)
-    trades = apply_st(trades, st_on)
+    trades = apply_linreg(trades, lr_on)
     S = summarize(trades, now)
-    strategy = (" + ".join(active) + (" + EMA20 (1H)" if ema_on else "")
-                + (" + Supertrend" if st_on else ""))
+    strategy = " + ".join(active) + (" + قناة الانحدار الخطي" if lr_on else "")
     size_txt = (f"رأس مال ${TRADE_USD:,.0f} لكل صفقة" if SIZE_NOTIONAL
                 else f"مخاطرة ${TRADE_USD:,.0f} لكل صفقة")
     T, monthly = S["T"], S["monthly"]
@@ -798,10 +773,8 @@ def render(interval, active, by_strategy, errors, last_candle, market, ema_on, s
     render_sizing(raw_base, now, mins)
     render_filter_compare("⚖️ فلتر HalfTrend: معه وبدونه", "HalfTrend", raw, now,
                           lambda x: apply_dir(x, True))
-    render_filter_compare("📈 فلتر EMA20 على 1H: معه وبدونه", "EMA20 (1H)", raw, now,
-                          lambda x: apply_ema(x, True))
-    render_filter_compare("🟢 فلتر Supertrend: معه وبدونه", "Supertrend", raw, now,
-                          lambda x: apply_st(x, True))
+    render_filter_compare("📈 فلتر قناة الانحدار الخطي: معه وبدونه", "قناة الانحدار", raw, now,
+                          lambda x: apply_linreg(x, True))
     render_analysis(T, now, RR)
     render_diagnosis(T, now, mins, RR, monthly, market)
 
@@ -814,14 +787,13 @@ for _k, (_fn, _desc) in STRATEGIES.items():
         active.append(_k)
         st.caption(_desc)
 
-EMA_ON = st.checkbox(
-    "📈 فلتر متوسط EMA20 على فريم 1H", value=False, key="ema_on",
-    help="شراء فقط إذا كان السعر فوق EMA20 المحسوب على شموع 1H (بيع: العكس).")
-ST_ON = st.checkbox(
-    "🟢 فلتر Supertrend (ATR 10، معامل 1)", value=False, key="st_on",
-    help="شراء فقط إذا كان Supertrend صاعدًا (بيع: العكس). يُحسب على الفريم المختار.")
-if ST_ON:
-    st.caption(f"Supertrend: ATR Length {ST_LEN}، Factor {ST_MULT:g}. عدّل القيم من ⚙️ الإعدادات.")
+LR_ON = st.checkbox(
+    "📈 فلتر قناة الانحدار الخطي (Linear Regression Channel)", value=False, key="lr_on",
+    help="شراء فقط إذا كان ميل القناة صاعدًا والإغلاق فوق خطها الأوسط (بيع: العكس).")
+if LR_ON:
+    cap_txt = " — ممنوع الشراء فوق الحد العلوي" if LR_CAP else ""
+    st.caption(f"شراء فقط إذا كان ميل القناة صاعدًا والإغلاق فوق الخط الأوسط (طول {LR_LEN}، "
+               f"انحراف ×{LR_MULT:g}){cap_txt}. عدّل القيم من ⚙️ الإعدادات.")
 
 tf = st.radio("الفريم", list(TIMEFRAMES), index=list(TIMEFRAMES).index("1h"),
               format_func=lambda k: TIMEFRAMES[k][0], horizontal=True, label_visibility="collapsed")
@@ -832,7 +804,7 @@ if not active:
 else:
     with st.spinner("جاري جلب البيانات... (أول تشغيل قد يستغرق دقيقة، وبعدها يصبح سريعًا)"):
         by_strategy, errors, last_candle, market = compute(
-            tf, TIMEFRAMES[tf][1], ATR_SL, RR, ALLOW_SELL, HT_AMP, ST_LEN, ST_MULT,
+            tf, TIMEFRAMES[tf][1], ATR_SL, RR, ALLOW_SELL, HT_AMP, LR_LEN, LR_MULT, LR_CAP,
             tuple(STRATEGIES))
 
-    render(tf, active, by_strategy, errors, last_candle, market, EMA_ON, ST_ON)
+    render(tf, active, by_strategy, errors, last_candle, market, LR_ON)
