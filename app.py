@@ -25,8 +25,7 @@ TIMEFRAMES = {
 }
 
 PAIRS = {
-    "Ethereum": "ETHUSDT", "NEAR": "NEARUSDT", "Injective": "INJUSDT",
-    "Chainlink": "LINKUSDT", "Hedera": "HBARUSDT",
+    "NEAR": "NEARUSDT", "Injective": "INJUSDT", "Chainlink": "LINKUSDT",
 }
 BASES = ["https://data-api.binance.vision", "https://api.binance.com"]
 AR_MONTHS = ["يناير", "فبراير", "مارس", "أبريل", "مايو", "يونيو",
@@ -96,19 +95,19 @@ def setting_bool(label, key, default):
     return v
 
 
-ATR_SL = setting("ATR SL:", "atr_sl", 9.0, min_value=0.1, max_value=10.0, step=0.1, format="%.2f")
-RR = setting("R : R :", "rr", 6.8, min_value=0.1, max_value=10.0, step=0.1, format="%.2f")
-ALLOW_SELL = setting_bool("تفعيل صفقات SELL (بيع على المكشوف)", "allow_sell", False)
+ATR_SL = setting("ATR SL:", "atr_sl", 10.0, min_value=0.1, max_value=30.0, step=0.1, format="%.2f")
+RR = setting("R : R :", "rr", 10.0, min_value=0.1, max_value=30.0, step=0.1, format="%.2f")
 HT_ON = setting_bool("فلتر HalfTrend: شراء فقط إذا كان HalfTrend صاعدًا", "ht_on", True)
 HT_AMP = int(setting("Amplitude لـ HalfTrend:", "ht_amp", 2, min_value=1, max_value=50, step=1))
-ADX_ON = setting_bool("فلتر ADX: لا دخول إلا إذا ADX أكبر من الحد", "adx_on", False)
-ADX_MIN = setting("الحد الأدنى لـ ADX:", "adx_min", 25.0, min_value=5.0, max_value=60.0, step=1.0, format="%.0f")
-MA_ON = setting_bool("فلتر MA 200: شراء فقط فوقه (وبيع تحته)", "ma_on", False)
-CONF_ON = setting_bool("تأكيد الاختراق: شمعة ثانية تغلق فوق المستوى", "conf_on", False)
-VOL_ON = setting_bool("فلتر الحجم: حجم شمعة الإشارة مرتفع", "vol_on", False)
-VOL_MULT = setting("مضاعف الحجم (× متوسط 20 شمعة):", "vol_mult", 1.5, min_value=0.5, max_value=5.0, step=0.1, format="%.1f")
-TRAIL_ON = setting_bool("وقف متحرك (Trailing Stop)", "trail_on", False)
-TRAIL_X = setting("مسافة الوقف المتحرك (× مسافة الوقف الأصلية):", "trail_x", 1.0, min_value=0.2, max_value=5.0, step=0.1, format="%.1f")
+
+# ثوابت معطّلة (حُذفت من الواجهة)
+ALLOW_SELL = False
+ADX_ON, ADX_MIN = False, 25.0
+MA_ON = False
+CONF_ON = False
+VOL_ON, VOL_MULT = False, 1.5
+TRAIL_ON, TRAIL_X = False, 1.0
+
 SIZE_NOTIONAL = True   # المبلغ = رأس المال المستثمر في الصفقة (مخفي)
 TRADE_USD = 100.0      # المبلغ لكل صفقة بالدولار (مخفي)
 
