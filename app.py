@@ -96,29 +96,14 @@ def setting_bool(label, key, default):
     return v
 
 
-ATR_SL = setting("ATR SL:", "atr_sl", 7.5, min_value=0.1, max_value=10.0, step=0.1, format="%.2f")
-RR = setting("R : R :", "rr", 6.0, min_value=0.1, max_value=10.0, step=0.1, format="%.2f")
+ATR_SL = setting("ATR SL:", "atr_sl", 9.0, min_value=0.1, max_value=10.0, step=0.1, format="%.2f")
+RR = setting("R : R :", "rr", 6.8, min_value=0.1, max_value=10.0, step=0.1, format="%.2f")
 ALLOW_SELL = setting_bool("تفعيل صفقات SELL (بيع على المكشوف)", "allow_sell", False)
-TREND_FILTER = setting_bool("تفعيل فلتر الاتجاه (شراء فوق EMA فقط، وبيع تحتها)", "trend_filter", True)
-TREND_EMA = int(setting("طول EMA لفلتر الاتجاه:", "trend_ema", 200, min_value=5, max_value=1000, step=5))
-BE_ON = setting_bool("تفعيل Breakeven (نقل الوقف إلى سعر الدخول)", "be_on", True)
+BE_ON = setting_bool("تفعيل Breakeven (نقل الوقف إلى سعر الدخول)", "be_on", False)
 BE_R = setting("تفعيل Breakeven عند ربح (R):", "be_r", 2.4, min_value=0.1, max_value=10.0, step=0.1, format="%.1f")
 BE_TRIGGER = BE_R if BE_ON else 0.0
-ST_ON = setting_bool("فلتر Supertrend: شراء فقط إذا كان Supertrend صاعدًا", "st_on", False)
-ST_LEN = int(setting("طول ATR لـ Supertrend:", "st_len", 10, min_value=2, max_value=100, step=1))
-ST_MULT = float(setting("معامل Supertrend:", "st_mult", 3.0, min_value=0.5, max_value=10.0, step=0.1, format="%.1f"))
-HT_ON = setting_bool("فلتر HalfTrend: شراء فقط إذا كان HalfTrend صاعدًا", "ht_on", False)
+HT_ON = setting_bool("فلتر HalfTrend: شراء فقط إذا كان HalfTrend صاعدًا", "ht_on", True)
 HT_AMP = int(setting("Amplitude لـ HalfTrend:", "ht_amp", 2, min_value=1, max_value=50, step=1))
-EV_ON = setting_bool("فلتر EMA / VWAP: شراء فقط إذا كانت EMA فوق VWAP والسعر فوقهما", "ev_on", False)
-EV_LEN = int(setting("طول EMA لفلتر EMA / VWAP:", "ev_len", 9, min_value=2, max_value=200, step=1))
-MOM_ON = setting_bool("فلتر الزخم اليومي: شراء فقط إذا كانت العملة خضراء اليوم (UTC)", "mom_on", False)
-VW_ON = setting_bool("فلتر VWAP اللحظي: شراء فقط إذا كان السعر فوق VWAP", "vw_on", False)
-HVN_ON = setting_bool("فلتر HVN: شراء فقط إذا كان السعر فوق أعلى عقدة حجم (POC) لآخر N شمعة", "hvn_on", False)
-HVN_LEN = int(setting("عدد الشموع لبروفايل الحجم:", "hvn_len", 100, min_value=20, max_value=500, step=10))
-DL_ON = setting_bool("فلتر Delta: شراء فقط إذا كان دلتا الشمعة موجبًا (مشترون عدوانيون)", "dl_on", False)
-DL_MIN = float(setting("الحد الأدنى لدلتا % من الحجم:", "dl_min", 10.0, min_value=0.0, max_value=100.0, step=1.0, format="%.0f"))
-AB_ON = setting_bool("فلتر الامتصاص: شراء فقط بعد امتصاص بيع ثقيل في آخر 3 شموع", "ab_on", False)
-AB_MULT = float(setting("حجم الامتصاص × متوسط 20 شمعة:", "ab_mult", 1.5, min_value=1.0, max_value=10.0, step=0.1, format="%.1f"))
 SIZE_NOTIONAL = True   # المبلغ = رأس المال المستثمر في الصفقة (مخفي)
 TRADE_USD = 100.0      # المبلغ لكل صفقة بالدولار (مخفي)
 
@@ -193,34 +178,6 @@ def ema(s, n):
     return s.ewm(span=n, adjust=False).mean()
 
 
-def vwap_daily(df):
-    """VWAP يُعاد ضبطه كل يوم (UTC)، بالسعر النموذجي (H+L+C)/3."""
-    tp = (df["high"] + df["low"] + df["close"]) / 3
-    day = df["time"].dt.date
-    pv = (tp * df["vol"]).groupby(day).cumsum()
-    v = df["vol"].groupby(day).cumsum()
-    return pv / v.replace(0, np.nan)
-
-
-def supertrend_dir(df, n=10, mult=3.0):
-    """اتجاه Supertrend: +1 صاعد، -1 هابط."""
-    atr = atr_sma(df, n).values
-    hl2 = ((df["high"] + df["low"]) / 2).values
-    c = df["close"].values
-    ub, lb = hl2 + mult * atr, hl2 - mult * atr
-    fub, flb, d = ub.copy(), lb.copy(), np.ones(len(c))
-    for i in range(1, len(c)):
-        fub[i] = ub[i] if (ub[i] < fub[i - 1] or c[i - 1] > fub[i - 1]) else fub[i - 1]
-        flb[i] = lb[i] if (lb[i] > flb[i - 1] or c[i - 1] < flb[i - 1]) else flb[i - 1]
-        if d[i - 1] == 1 and c[i] < flb[i]:
-            d[i] = -1
-        elif d[i - 1] == -1 and c[i] > fub[i]:
-            d[i] = 1
-        else:
-            d[i] = d[i - 1]
-    return d
-
-
 def halftrend_dir(df, amp=2):
     """HalfTrend (everget): 0 = صاعد، 1 = هابط."""
     h, l, c = df["high"].values, df["low"].values, df["close"].values
@@ -244,56 +201,6 @@ def halftrend_dir(df, amp=2):
                 cur, nxt, max_low = 0, 1, lp[i]
         trend[i] = cur
     return trend
-
-
-def ev_up(df, n=9):
-    """صاعد = EMA فوق VWAP والإغلاق فوق الاثنين (VWAP يومي UTC)."""
-    c = df["close"]
-    e, vw = ema(c, n), vwap_daily(df)
-    return ((e > vw) & (c > e) & (c > vw)).fillna(False).values
-
-
-def mom_up(df):
-    """الزخم اليومي: الإغلاق الحالي أعلى من افتتاح اليوم (UTC) = العملة خضراء اليوم."""
-    day = df["time"].dt.date
-    day_open = df["open"].groupby(day).transform("first")
-    return (df["close"] > day_open).values
-
-
-def vw_up(df):
-    """السعر فوق VWAP اليومي."""
-    return (df["close"] > vwap_daily(df)).fillna(False).values
-
-
-def hvn_up(df, n=100, bins=24, hold=3):
-    """السعر فوق POC (أعلى عقدة حجم) محسوبًا على آخر n شمعة سابقة (بدون نظرة للمستقبل)."""
-    tp = ((df["high"] + df["low"] + df["close"]) / 3).values
-    v, c = df["vol"].values, df["close"].values
-    poc = np.full(len(c), np.nan)
-    for i in range(n, len(c), hold):
-        p, w = tp[i - n:i], v[i - n:i]
-        lo, hi = p.min(), p.max()
-        if hi <= lo:
-            continue
-        h, edges = np.histogram(p, bins=bins, range=(lo, hi), weights=w)
-        k = int(h.argmax())
-        poc[i:i + hold] = (edges[k] + edges[k + 1]) / 2
-    return c > poc
-
-
-def delta_up(df, min_pct=10.0):
-    """Delta = شراء عدواني − بيع عدواني (من taker buy volume). موجب وبنسبة كافية من الحجم."""
-    d = 2 * df["tb"] - df["vol"]
-    return ((d > 0) & (d >= df["vol"] * min_pct / 100)).fillna(False).values
-
-
-def absorb_up(df, mult=1.5, look=3):
-    """امتصاص بيع ثقيل: حجم كبير + دلتا سالب + إغلاق في النصف الأعلى، خلال آخر look شموع."""
-    v, c, h, l = df["vol"], df["close"], df["high"], df["low"]
-    d = 2 * df["tb"] - v
-    avg = v.rolling(20).mean().shift(1)
-    a = (v > mult * avg) & (d < 0) & (c > l + (h - l) / 2)
-    return (a.astype(float).rolling(look, min_periods=1).max() > 0).values
 
 
 def atr_sma(df, n):
@@ -408,14 +315,7 @@ def simulate(df, sigs, atr, sl_mult, rr, risk_usd, allow_sell, name, trend=None,
         out.append({"name": name, "side": s["side"], "time": s["time"], "entry": e,
                     "sl": sl, "tp": tp, "status": status, "exit": exit_time,
                     "pnl": pnl, "fresh": i == n - 1,
-                    "st_up": True if flags is None else bool(flags["st"][i]),
-                    "ht_up": True if flags is None else bool(flags["ht"][i]),
-                    "ev_up": True if flags is None else bool(flags["ev"][i]),
-                    "mo_up": True if flags is None else bool(flags["mo"][i]),
-                    "vw_up": True if flags is None else bool(flags["vw"][i]),
-                    "hv_up": True if flags is None else bool(flags["hv"][i]),
-                    "dl_up": True if flags is None else bool(flags["dl"][i]),
-                    "ab_up": True if flags is None else bool(flags["ab"][i])})
+                    "ht_up": True if flags is None else bool(flags["ht"][i])})
     return out
 
 
@@ -431,25 +331,17 @@ def month_stats(df):
 
 
 @st.cache_data(ttl=600, show_spinner=False)
-def compute(interval, mins, atr_sl, rr, allow_sell, trend_filter, trend_ema, be_r, st_len, st_mult, ht_amp, ev_len, hvn_len, dl_min, ab_mult, names):
+def compute(interval, mins, atr_sl, rr, allow_sell, be_r, ht_amp, names):
     """يحسب كل الاستراتيجيات لكل العملات بالتوازي. النتيجة تُخزَّن 10 دقائق."""
     def work(item):
         name, sym = item
         try:
             df = load_symbol(sym, interval, mins)
             atr = atr_sma(df, ATR_LEN)
-            trend = ema(df["close"], trend_ema) if trend_filter else None
-            flags = {"st": supertrend_dir(df, st_len, st_mult) == 1,
-                     "ht": halftrend_dir(df, ht_amp) == 0,
-                     "ev": ev_up(df, ev_len),
-                     "mo": mom_up(df),
-                     "vw": vw_up(df),
-                     "hv": hvn_up(df, hvn_len),
-                     "dl": delta_up(df, dl_min),
-                     "ab": absorb_up(df, ab_mult)}
+            flags = {"ht": halftrend_dir(df, ht_amp) == 0}
             res = {}
             for sname, (fn, _) in STRATEGIES.items():
-                res[sname] = simulate(df, fn(df), atr, atr_sl, rr, RISK_USD, allow_sell, name, trend, be_r, flags)
+                res[sname] = simulate(df, fn(df), atr, atr_sl, rr, RISK_USD, allow_sell, name, None, be_r, flags)
             return name, res, df["time"].iloc[-1], None, month_stats(df)
         except Exception as e:  # noqa: BLE001
             return name, {}, None, str(e)[:120], {}
@@ -723,43 +615,22 @@ def render_sizing(base_trades, now, mins):
                "للصفقات المغلقة بعد الفلاتر الحالية.")
 
 
-def apply_dir(trades, st=False, ht=False, ev=False, mo=False, vw=False, hv=False, dl=False, ab=False):
-    """Supertrend/HalfTrend/EMA-VWAP: شراء فقط إذا كانت المفعّلة صاعدة، وبيع فقط إذا كانت كلها هابطة.
-    فلاتر الزخم اليومي / VWAP / HVN / Delta / الامتصاص للشراء فقط: إذا فُعّل أيٌّ منها تُحذف صفقات SELL."""
-    out = []
-    for t in trades:
-        flags = [t[k] for k, on in (("st_up", st), ("ht_up", ht), ("ev_up", ev)) if on]
-        buy_only = [t[k] for k, on in (("mo_up", mo), ("vw_up", vw), ("hv_up", hv),
-                                       ("dl_up", dl), ("ab_up", ab)) if on]
-        if t["side"] == "BUY":
-            ok = all(flags) and all(buy_only)
-        else:
-            ok = (not any(flags)) and not buy_only
-        if ok:
-            out.append(t)
-    return out
+def apply_dir(trades, ht_on):
+    """HalfTrend: شراء فقط إذا كان صاعدًا، وبيع فقط إذا كان هابطًا."""
+    if not ht_on:
+        return trades
+    return [t for t in trades
+            if (t["side"] == "BUY" and t["ht_up"]) or (t["side"] == "SELL" and not t["ht_up"])]
 
 
 def render_filters(raw, now):
-    st.markdown("## ⚖️ مقارنة الفلاتر")
-    variants = [("بدون فلتر", raw),
-                ("Supertrend", apply_dir(raw, st=True)),
-                ("HalfTrend", apply_dir(raw, ht=True)),
-                ("EMA / VWAP", apply_dir(raw, ev=True)),
-                ("الثلاثة معًا", apply_dir(raw, st=True, ht=True, ev=True)),
-                ("الزخم اليومي", apply_dir(raw, mo=True)),
-                ("VWAP اللحظي", apply_dir(raw, vw=True)),
-                ("HVN / POC", apply_dir(raw, hv=True)),
-                ("Delta", apply_dir(raw, dl=True)),
-                ("الامتصاص", apply_dir(raw, ab=True)),
-                ("HVN + Delta + الامتصاص", apply_dir(raw, hv=True, dl=True, ab=True))]
-    base = halves(raw, now)
+    st.markdown("## ⚖️ فلتر HalfTrend: معه وبدونه")
+    base, h = halves(raw, now), halves(apply_dir(raw, True), now)
     rows = ""
-    for i, (label, tr) in enumerate(variants):
-        h = halves(tr, now)
-        wr = h["w"] / (h["w"] + h["l"]) * 100 if (h["w"] + h["l"]) else 0.0
+    for label, x in (("بدون فلتر", base), ("HalfTrend", h)):
+        wr = x["w"] / (x["w"] + x["l"]) * 100 if (x["w"] + x["l"]) else 0.0
         badge = ""
-        if i:
+        if x is h:
             checks = []
             if base["n1"]:
                 checks.append(h["h1"] > base["h1"])
@@ -768,11 +639,11 @@ def render_filters(raw, now):
             badge = ("✅ تحسّن في النصفين" if checks and all(checks) else
                      "❌ لم يتحسّن" if not any(checks) else "⚠️ تحسّن في نصف واحد")
         rows += (f'<div class="mrow"><span><b>{label}</b> {badge}<br>'
-                 f'<small>{h["n"]} صفقة — نجاح {wr:.1f}% — يناير–يونيو {money(h["h1"])} / '
-                 f'يوليو–ديسمبر {money(h["h2"])}</small></span>'
-                 f'<b class="{cls(h["h1"] + h["h2"])}">{money(h["h1"] + h["h2"])}</b></div>')
+                 f'<small>{x["n"]} صفقة — نجاح {wr:.1f}% — يناير–يونيو {money(x["h1"])} / '
+                 f'يوليو–ديسمبر {money(x["h2"])}</small></span>'
+                 f'<b class="{cls(x["h1"] + x["h2"])}">{money(x["h1"] + x["h2"])}</b></div>')
     st.markdown(rows, unsafe_allow_html=True)
-    st.caption("اعتمد فلترًا فقط إذا ظهرت ✅ في النصفين معًا. الفلاتر تقلّل عدد الصفقات، فقد تحذف الرابحة مع الخاسرة.")
+    st.caption("اعتمد الفلتر فقط إذا ظهرت ✅ في النصفين معًا. الفلتر يقلّل عدد الصفقات، فقد يحذف الرابحة مع الخاسرة.")
 
 
 def halves(trades, now):
@@ -800,7 +671,7 @@ def render(interval, strategy, by_strategy, errors, last_candle, market):
     raw_base = by_strategy[strategy]
     raw = scale_trades(raw_base, SIZE_NOTIONAL, TRADE_USD)
     trades = raw
-    trades = apply_dir(trades, ST_ON, HT_ON, EV_ON, MOM_ON, VW_ON, HVN_ON, DL_ON, AB_ON)
+    trades = apply_dir(trades, HT_ON)
     S = summarize(trades, now)
     size_txt = (f"رأس مال ${TRADE_USD:,.0f} لكل صفقة" if SIZE_NOTIONAL
                 else f"مخاطرة ${TRADE_USD:,.0f} لكل صفقة")
@@ -887,6 +758,6 @@ st.caption(STRATEGIES[strategy][1] + " — ممنوع الدخول يومي ال
 
 with st.spinner("جاري جلب البيانات... (أول تشغيل قد يستغرق دقيقة، وبعدها يصبح سريعًا)"):
     by_strategy, errors, last_candle, market = compute(
-        tf, TIMEFRAMES[tf][1], ATR_SL, RR, ALLOW_SELL, TREND_FILTER, TREND_EMA, BE_TRIGGER, ST_LEN, ST_MULT, HT_AMP, EV_LEN, HVN_LEN, DL_MIN, AB_MULT, tuple(STRATEGIES))
+        tf, TIMEFRAMES[tf][1], ATR_SL, RR, ALLOW_SELL, BE_TRIGGER, HT_AMP, tuple(STRATEGIES))
 
 render(tf, strategy, by_strategy, errors, last_candle, market)
