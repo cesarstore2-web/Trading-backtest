@@ -15,7 +15,6 @@ ATR_LEN = 14       # ATR بمتوسط بسيط (SMA)
 RISK_USD = 100.0   # مخاطرة ثابتة لكل صفقة: الخسارة = -100$ والربح = 100$ × R:R
 BLOCKED_WEEKDAYS = {0, 5}  # منع الدخول يوم الاثنين (0) والسبت (5) بتوقيت UTC
 ONE_TRADE_PER_COIN = False  # False = دخول كل الإشارات حتى لو كانت صفقة سابقة مفتوحة
-GAP_ATR = 0.2      # الفجوة الواضحة بين EMA 9 و VWAP = 0.2 × ATR على الأقل
 
 _NOW = datetime.now(timezone.utc)
 HISTORY_DAYS = (_NOW - datetime(_NOW.year, 1, 1, tzinfo=timezone.utc)).days + 16  # من 1 يناير + إحماء
@@ -110,8 +109,8 @@ ST_LEN = int(setting("طول ATR لـ Supertrend:", "st_len", 10, min_value=2, m
 ST_MULT = float(setting("معامل Supertrend:", "st_mult", 3.0, min_value=0.5, max_value=10.0, step=0.1, format="%.1f"))
 HT_ON = setting_bool("فلتر HalfTrend: شراء فقط إذا كان HalfTrend صاعدًا", "ht_on", False)
 HT_AMP = int(setting("Amplitude لـ HalfTrend:", "ht_amp", 2, min_value=1, max_value=50, step=1))
-FR_ON = setting_bool("فلتر Fractal: شراء فقط في هيكل قيعان أعلى فوق آخر فراكتل", "fr_on", False)
-FR_LEN = int(setting("طول Fractal (شموع على كل جانب):", "fr_len", 2, min_value=1, max_value=10, step=1))
+EV_ON = setting_bool("فلتر EMA / VWAP: شراء فقط إذا كانت EMA فوق VWAP والسعر فوقهما", "ev_on", False)
+EV_LEN = int(setting("طول EMA لفلتر EMA / VWAP:", "ev_len", 9, min_value=2, max_value=200, step=1))
 SIZE_NOTIONAL = setting_bool("المبلغ = رأس المال المستثمر في الصفقة (بدل المخاطرة عند الوقف)", "size_notional", True)
 TRADE_USD = float(setting("المبلغ لكل صفقة ($):", "trade_usd", 100.0, min_value=1.0, max_value=100000.0, step=10.0))
 
@@ -239,20 +238,11 @@ def halftrend_dir(df, amp=2):
     return trend
 
 
-def fractal_bull(df, k=2):
-    """هيكل صاعد: آخر قاع فراكتل مؤكد أعلى من الذي قبله، والإغلاق فوق آخر قاع فراكتل.
-    الفراكتل يُؤكَّد بعد k شموع من تكوّنه (بدون إعادة رسم)."""
-    l, c = df["low"], df["close"].values
-    n = len(c)
-    is_low = (l == l.rolling(2 * k + 1, center=True).min()).fillna(False).values
-    last, prev = np.full(n, np.nan), np.full(n, np.nan)
-    cur_last = cur_prev = np.nan
-    conf = {int(p) + k: l.values[p] for p in np.flatnonzero(is_low) if p + k < n}
-    for i in range(n):
-        if i in conf:
-            cur_prev, cur_last = cur_last, conf[i]
-        last[i], prev[i] = cur_last, cur_prev
-    return (last > prev) & (c > last)
+def ev_up(df, n=9):
+    """صاعد = EMA فوق VWAP والإغلاق فوق الاثنين (VWAP يومي UTC)."""
+    c = df["close"]
+    e, vw = ema(c, n), vwap_daily(df)
+    return ((e > vw) & (c > e) & (c > vw)).fillna(False).values
 
 
 def atr_sma(df, n):
@@ -276,32 +266,18 @@ def to_signals(df, buy, sell):
 
 
 # ───────────────────── الاستراتيجيات (كل واحدة مستقلة) ─────────────────────
-def strat_ema_vwap(df, n=9):
-    """EMA 9 × VWAP Crossover:
-    1) EMA 9 تقطع VWAP من الأسفل.  2) تبقى فوقه بفجوة واضحة.
-    3) شمعة الكروس مغلقة فوق الخطين.  4) الدخول عندما تكسر الشمعة التالية قمة شمعة الكروس.
-    (SELL = العكس تمامًا.) الدخول عند إغلاق شمعة الكسر."""
-    c, h, l = df["close"], df["high"], df["low"]
-    e, vw, atr = ema(c, n), vwap_daily(df), atr_sma(df, ATR_LEN)
-    up = e > vw
-    cross_up = up & ~up.shift(1, fill_value=True)     # قطع من الأسفل
-    cross_dn = ~up & up.shift(1, fill_value=False)    # قطع من الأعلى
-    gap_ok = (e - vw).abs() >= GAP_ATR * atr
-
-    # شمعة الكروس (الشمعة السابقة): الإغلاق فوق/تحت الخطين
-    cc_buy = (cross_up & (c > e) & (c > vw)).shift(1, fill_value=False)
-    cc_sell = (cross_dn & (c < e) & (c < vw)).shift(1, fill_value=False)
-
-    # الشمعة الحالية تكسر قمة/قاع شمعة الكروس مع بقاء الشروط
-    buy = cc_buy & (h > h.shift(1)) & up & (c > e) & (c > vw) & gap_ok
-    sell = cc_sell & (l < l.shift(1)) & ~up & (c < e) & (c < vw) & gap_ok
+def strat_donchian(df, n=20):
+    c = df["close"]
+    hh = df["high"].rolling(n).max().shift(1)
+    ll = df["low"].rolling(n).min().shift(1)
+    buy = (c > hh) & (c.shift(1) <= hh.shift(1))
+    sell = (c < ll) & (c.shift(1) >= ll.shift(1))
     return to_signals(df, buy, sell)
 
 
 STRATEGIES = {
-    "EMA 9 x VWAP Crossover": (strat_ema_vwap,
-                               "EMA 9 تقطع VWAP من الأسفل مع فجوة واضحة والسعر فوق الخطين؛ "
-                               "الدخول عند كسر الشمعة التالية لقمة شمعة الكروس."),
+    "Donchian Breakout 20": (strat_donchian,
+                             "شراء عند إغلاق فوق أعلى قمة لآخر 20 شمعة (اختراق)، وبيع عند الإغلاق تحت أدنى قاع."),
 }
 
 
@@ -383,7 +359,7 @@ def simulate(df, sigs, atr, sl_mult, rr, risk_usd, allow_sell, name, trend=None,
                     "pnl": pnl, "fresh": i == n - 1,
                     "st_up": True if flags is None else bool(flags["st"][i]),
                     "ht_up": True if flags is None else bool(flags["ht"][i]),
-                    "fr_up": True if flags is None else bool(flags["fr"][i])})
+                    "ev_up": True if flags is None else bool(flags["ev"][i])})
     return out
 
 
@@ -399,7 +375,7 @@ def month_stats(df):
 
 
 @st.cache_data(ttl=600, show_spinner=False)
-def compute(interval, mins, atr_sl, rr, allow_sell, trend_filter, trend_ema, be_r, st_len, st_mult, ht_amp, fr_len, names):
+def compute(interval, mins, atr_sl, rr, allow_sell, trend_filter, trend_ema, be_r, st_len, st_mult, ht_amp, ev_len, names):
     """يحسب كل الاستراتيجيات لكل العملات بالتوازي. النتيجة تُخزَّن 10 دقائق."""
     def work(item):
         name, sym = item
@@ -409,7 +385,7 @@ def compute(interval, mins, atr_sl, rr, allow_sell, trend_filter, trend_ema, be_
             trend = ema(df["close"], trend_ema) if trend_filter else None
             flags = {"st": supertrend_dir(df, st_len, st_mult) == 1,
                      "ht": halftrend_dir(df, ht_amp) == 0,
-                     "fr": fractal_bull(df, fr_len)}
+                     "ev": ev_up(df, ev_len)}
             res = {}
             for sname, (fn, _) in STRATEGIES.items():
                 res[sname] = simulate(df, fn(df), atr, atr_sl, rr, RISK_USD, allow_sell, name, trend, be_r, flags)
@@ -686,22 +662,22 @@ def render_sizing(base_trades, now, mins):
                "للصفقات المغلقة بعد الفلاتر الحالية.")
 
 
-def apply_dir(trades, st_on, ht_on, fr_on):
+def apply_dir(trades, st_on, ht_on, ev_on):
     """شراء فقط إذا كانت المؤشرات المفعّلة صاعدة، وبيع فقط إذا كانت كلها هابطة."""
     out = []
     for t in trades:
-        flags = [t[k] for k, on in (("st_up", st_on), ("ht_up", ht_on), ("fr_up", fr_on)) if on]
+        flags = [t[k] for k, on in (("st_up", st_on), ("ht_up", ht_on), ("ev_up", ev_on)) if on]
         if not flags or (t["side"] == "BUY" and all(flags)) or (t["side"] == "SELL" and not any(flags)):
             out.append(t)
     return out
 
 
 def render_filters(raw, now):
-    st.markdown("## ⚖️ مقارنة الفلاتر: Supertrend / HalfTrend / Fractal")
+    st.markdown("## ⚖️ مقارنة الفلاتر: Supertrend / HalfTrend / EMA-VWAP")
     variants = [("بدون فلتر", raw),
                 ("Supertrend", apply_dir(raw, True, False, False)),
                 ("HalfTrend", apply_dir(raw, False, True, False)),
-                ("Fractal", apply_dir(raw, False, False, True)),
+                ("EMA / VWAP", apply_dir(raw, False, False, True)),
                 ("الثلاثة معًا", apply_dir(raw, True, True, True))]
     base = halves(raw, now)
     rows = ""
@@ -750,7 +726,7 @@ def render(interval, strategy, by_strategy, errors, last_candle, market):
     raw_base = by_strategy[strategy]
     raw = scale_trades(raw_base, SIZE_NOTIONAL, TRADE_USD)
     trades = raw
-    trades = apply_dir(trades, ST_ON, HT_ON, FR_ON)
+    trades = apply_dir(trades, ST_ON, HT_ON, EV_ON)
     S = summarize(trades, now)
     size_txt = (f"رأس مال ${TRADE_USD:,.0f} لكل صفقة" if SIZE_NOTIONAL
                 else f"مخاطرة ${TRADE_USD:,.0f} لكل صفقة")
@@ -832,11 +808,11 @@ def render(interval, strategy, by_strategy, errors, last_candle, market):
 
 tf = st.radio("الفريم", list(TIMEFRAMES), index=list(TIMEFRAMES).index("1h"),
               format_func=lambda k: TIMEFRAMES[k][0], horizontal=True, label_visibility="collapsed")
-strategy = "EMA 9 x VWAP Crossover"
+strategy = "Donchian Breakout 20"
 st.caption(STRATEGIES[strategy][1] + " — ممنوع الدخول يومي الاثنين والسبت (UTC).")
 
 with st.spinner("جاري جلب البيانات... (أول تشغيل قد يستغرق دقيقة، وبعدها يصبح سريعًا)"):
     by_strategy, errors, last_candle, market = compute(
-        tf, TIMEFRAMES[tf][1], ATR_SL, RR, ALLOW_SELL, TREND_FILTER, TREND_EMA, BE_TRIGGER, ST_LEN, ST_MULT, HT_AMP, FR_LEN, tuple(STRATEGIES))
+        tf, TIMEFRAMES[tf][1], ATR_SL, RR, ALLOW_SELL, TREND_FILTER, TREND_EMA, BE_TRIGGER, ST_LEN, ST_MULT, HT_AMP, EV_LEN, tuple(STRATEGIES))
 
 render(tf, strategy, by_strategy, errors, last_candle, market)
