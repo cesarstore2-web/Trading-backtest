@@ -42,7 +42,7 @@ html, body, [data-testid="stAppViewContainer"] { direction: rtl; }
   padding:22px 12px; text-align:center; margin-bottom:14px; }
 .month-card.neg { border-color:#d33; background:#2a1414; }
 .month-card .t { color:#9aa7a0; font-size:1.05rem; }
-.month-card .big { font-size:3rem; font-weight:800; margin:6px 0; }
+.month-card .big { font-size:3.2rem; font-weight:900; margin:6px 0; }
 .pos { color:#1ed760; } .neg-t { color:#ff4b4b; } .zero { color:#e6e6e6; }
 .month-card .stats { color:#e6e6e6; font-size:1.05rem; margin-top:6px; }
 .month-card .sub { color:#9aa7a0; margin-top:8px; }
@@ -98,6 +98,7 @@ def setting_bool(label, key, default):
 
 ATR_SL = setting("ATR SL:", "atr_sl", 10.0, min_value=0.1, max_value=30.0, step=0.1, format="%.2f")
 RR = setting("R : R :", "rr", 10.0, min_value=0.1, max_value=30.0, step=0.1, format="%.2f")
+ADX_MIN = float(setting("حد ADX الأدنى (أقل منه = سوق عرضي):", "adx_min", 25.0, min_value=5.0, max_value=60.0, step=1.0, format="%.0f"))
 MAX_PER_COIN = int(setting("عدد الصفقات المسموح بها لكل عملة (مفتوحة معًا، 0 = بلا حد):", "max_per_coin", 0,
                            min_value=0, max_value=50, step=1))
 
@@ -112,7 +113,7 @@ st.markdown("**الاستراتيجيات (فعّل واحدة أو أكثر):**
 STRAT_NAMES = ["Donchian Breakout", "EMA2 × WMA20 — 1H", "EMA4 × EMA24 — 1H"]
 _cols = st.columns(2)
 SELECTED = tuple(k for j, k in enumerate(STRAT_NAMES)
-                 if _cols[j % 2].checkbox(k, value=(j == 0), key=f"s_{j}"))
+                 if _cols[j % 2].checkbox(k, value=True, key=f"s_{j}"))
 if not SELECTED:
     st.markdown('<div class="info">فعّل استراتيجية واحدة على الأقل.</div>', unsafe_allow_html=True)
     st.stop()
@@ -126,9 +127,16 @@ if not COINS:
     st.markdown('<div class="info">فعّل عملة واحدة على الأقل.</div>', unsafe_allow_html=True)
     st.stop()
 
+# ── الفلاتر (مربعات ظاهرة دائمًا) ──
+st.markdown("**الفلاتر (فعّل واحدًا أو أكثر):**")
+_fc = st.columns(2)
+ICH_ON = _fc[0].checkbox("Ichimoku Cloud — السعر فوق السحابة", value=False, key="f_ich")
+ADX_ON = _fc[1].checkbox("ADX — الاتجاه قوي (فلترة السوق العرضي)", value=False, key="f_adx")
+ST_ON = _fc[0].checkbox("Supertrend — الاتجاه صاعد", value=False, key="f_st")
+SAR_ON = _fc[1].checkbox("Parabolic SAR — النقاط تحت السعر", value=False, key="f_sar")
+
 # ثوابت معطّلة (حُذفت من الواجهة)
 ALLOW_SELL = False
-ADX_ON, ADX_MIN = False, 25.0
 VOL_ON, VOL_MULT = False, 1.5
 TRAIL_ON, TRAIL_X = False, 1.0
 
@@ -231,6 +239,63 @@ def strat_htf_cross(df, sym, interval, mins, fast, slow, kind):
         m[idx[idx < n]] = True
         out.append(m)
     return to_signals(df, out[0], out[1])
+
+
+def ichimoku_flags(df):
+    """سحابة Ichimoku (9/26/52، إزاحة 26): (فوق السحابة، تحت السحابة). بلا نظر للمستقبل."""
+    h, l, c = df["high"], df["low"], df["close"]
+    tenkan = (h.rolling(9).max() + l.rolling(9).min()) / 2
+    kijun = (h.rolling(26).max() + l.rolling(26).min()) / 2
+    a = ((tenkan + kijun) / 2).shift(26)
+    b = ((h.rolling(52).max() + l.rolling(52).min()) / 2).shift(26)
+    top, bot = np.maximum(a, b), np.minimum(a, b)
+    return (c > top).values, (c < bot).values
+
+
+def supertrend_up(df, n=10, mult=3.0):
+    """Supertrend (ATR 10 × 3): True = صاعد."""
+    h, l, c = df["high"].values, df["low"].values, df["close"].values
+    atr = atr_sma(df, n).values
+    hl2 = (h + l) / 2
+    ub, lb = hl2 + mult * atr, hl2 - mult * atr
+    N = len(c)
+    fub, flb = ub.copy(), lb.copy()
+    up, trend = np.ones(N, bool), 1
+    for i in range(1, N):
+        fub[i] = ub[i] if (ub[i] < fub[i - 1] or c[i - 1] > fub[i - 1]) else fub[i - 1]
+        flb[i] = lb[i] if (lb[i] > flb[i - 1] or c[i - 1] < flb[i - 1]) else flb[i - 1]
+        if c[i] > fub[i - 1]:
+            trend = 1
+        elif c[i] < flb[i - 1]:
+            trend = -1
+        up[i] = trend == 1
+    return up
+
+
+def psar_up(df, step=0.02, mx=0.2):
+    """Parabolic SAR (0.02 / 0.2): True = النقطة تحت السعر (اتجاه صاعد)."""
+    h, l = df["high"].values, df["low"].values
+    N = len(h)
+    out = np.ones(N, bool)
+    if N < 3:
+        return out
+    up, sar, ep, af = True, l[0], h[0], step
+    for i in range(1, N):
+        sar = sar + af * (ep - sar)
+        if up:
+            sar = min(sar, l[i - 1], l[i - 2] if i >= 2 else l[i - 1])
+            if l[i] < sar:
+                up, sar, ep, af = False, ep, l[i], step
+            elif h[i] > ep:
+                ep, af = h[i], min(af + step, mx)
+        else:
+            sar = max(sar, h[i - 1], h[i - 2] if i >= 2 else h[i - 1])
+            if h[i] > sar:
+                up, sar, ep, af = True, ep, h[i], step
+            elif l[i] < ep:
+                ep, af = l[i], min(af + step, mx)
+        out[i] = up
+    return out
 
 
 def atr_sma(df, n):
@@ -353,6 +418,13 @@ def simulate(df, sigs, atr, sl_mult, rr, risk_usd, allow_sell, name, trend=None,
                 continue
             if opts["vol_on"] and not flags["volr"][i] >= opts["vol_mult"]:
                 continue
+            buy_side = s["side"] == "BUY"
+            if opts["ich_on"] and not (flags["ich_up"][i] if buy_side else flags["ich_dn"][i]):
+                continue
+            if opts["st_on"] and not (flags["st_up"][i] if buy_side else not flags["st_up"][i]):
+                continue
+            if opts["sar_on"] and not (flags["sar_up"][i] if buy_side else not flags["sar_up"][i]):
+                continue
         risk = atr.iloc[i] * sl_mult
         if not np.isfinite(risk) or risk <= 0:
             continue
@@ -397,10 +469,11 @@ def month_stats(df):
 
 @st.cache_data(ttl=600, show_spinner=False)
 def compute(interval, mins, atr_sl, rr, allow_sell, names,
-            adx_on, adx_min, conf_on, vol_on, vol_mult, trail_on, trail_x, don_n, coins):
+            adx_on, adx_min, conf_on, vol_on, vol_mult, trail_on, trail_x, don_n, coins, ich_on, st_on, sar_on):
     """يحسب كل الاستراتيجيات للعملات المختارة بالتوازي. النتيجة تُخزَّن 10 دقائق."""
     opts = {"adx_on": adx_on, "adx_min": adx_min, "vol_on": vol_on,
-            "vol_mult": vol_mult, "trail_on": trail_on, "trail_x": trail_x}
+            "vol_mult": vol_mult, "trail_on": trail_on, "trail_x": trail_x,
+            "ich_on": ich_on, "st_on": st_on, "sar_on": sar_on}
 
     def work(item):
         name, sym = item
@@ -410,6 +483,12 @@ def compute(interval, mins, atr_sl, rr, allow_sell, names,
             vavg = df["vol"].rolling(20).mean().values
             flags = {"adx": adx_wilder(df),
                      "volr": df["vol"].values / vavg}
+            if ich_on:
+                flags["ich_up"], flags["ich_dn"] = ichimoku_flags(df)
+            if st_on:
+                flags["st_up"] = supertrend_up(df)
+            if sar_on:
+                flags["sar_up"] = psar_up(df)
             res = {}
             for sname in names:
                 fn = STRATEGIES[sname][0]
@@ -454,8 +533,16 @@ def cls(v):
     return "pos" if v > 0.005 else "neg-t" if v < -0.005 else "zero"
 
 
-def summarize(trades, now):
+def to_frame(trades):
+    """DataFrame للصفقات مع ضمان أن عمود exit من نوع تاريخ حتى لو كانت كلها مفتوحة."""
     T = pd.DataFrame(trades)
+    if not T.empty:
+        T["exit"] = pd.to_datetime(T["exit"], utc=True)
+    return T
+
+
+def summarize(trades, now):
+    T = to_frame(trades)
     r = {"T": T, "realized": 0.0, "floating": 0.0, "wins": 0, "losses": 0,
          "monthly": {m: 0.0 for m in range(1, now.month + 1)}}
     if T.empty:
@@ -468,7 +555,6 @@ def summarize(trades, now):
     r["floating"] = float(T[T["status"] == "OPEN"]["pnl"].sum())
     for m, v in closed.groupby(closed["exit"].dt.month)["pnl"].sum().items():
         r["monthly"][int(m)] = float(v)
-    r["monthly"][now.month] += r["floating"]  # العائمة تُحسب في الشهر الحالي
     return r
 
 
@@ -661,7 +747,7 @@ def scale_trades(trades, notional, amount):
 
 def render_sizing(base_trades, now, mins):
     st.markdown("## 📐 صافي الربح حسب المبلغ المستثمر في كل صفقة")
-    T = pd.DataFrame(base_trades)
+    T = to_frame(base_trades)
     c = T[T["status"] != "OPEN"] if not T.empty else T
     c = c[c["exit"].dt.year == now.year] if not c.empty else c
     if c.empty:
@@ -718,7 +804,7 @@ def render_compare(by_strategy, now):
     rows = ""
     for k, tr in by_strategy.items():
         S = summarize(apply_max_per_coin(scale_trades(tr, SIZE_NOTIONAL, TRADE_USD), MAX_PER_COIN), now)
-        tot, cnt = S["realized"] + S["floating"], S["wins"] + S["losses"]
+        tot, cnt = S["realized"], S["wins"] + S["losses"]
         wr = S["wins"] / cnt * 100 if cnt else 0.0
         rows += (f'<div class="mrow"><span><b>{k}</b><br><small>{cnt} صفقة مغلقة — نجاح {wr:.1f}% — '
                  f'محققة {money(S["realized"])} / عائمة {money(S["floating"])}</small></span>'
@@ -752,13 +838,13 @@ def render(interval, strategy, by_strategy, errors, last_candle, market):
 
     st.markdown(
         f"""
-<div class="month-card {'neg' if total < 0 else ''}">
-  <div class="t">📅 {strategy} — أداء سنة {now.year} — فريم {interval}<br><small>{size_txt}</small></div>
-  <div class="big {cls(total)}"><span class="num">{money(total)}</span></div>
+<div class="month-card {'neg' if S['realized'] < 0 else ''}">
+  <div class="t">💰 الربح الصافي المحقق<br>📅 {strategy} — أداء سنة {now.year} — فريم {interval}<br><small>{size_txt}</small></div>
+  <div class="big {cls(S['realized'])}"><span class="num">{money(S['realized'])}</span></div>
   <div class="stats">✅ رابحة: {wins} &nbsp;|&nbsp; ❌ خاسرة: {losses} &nbsp;|&nbsp;
     🎯 النسبة: <span class="num">{rate:.1f}%</span></div>
-  <div class="sub">محققة: <span class="num">{money(S['realized'])}</span> &nbsp;|&nbsp;
-    عائمة: <span class="num">{money(S['floating'])}</span> &nbsp;|&nbsp; 🔓 مفتوحة: {opens}</div>
+  <div class="sub">عائمة: <span class="num">{money(S['floating'])}</span> &nbsp;|&nbsp; 🔓 مفتوحة: {opens}<br>
+    الإجمالي مع العائمة: <span class="num">{money(total)}</span></div>
 </div>
 """,
         unsafe_allow_html=True,
@@ -825,12 +911,16 @@ strategy = SELECTED[0] if len(SELECTED) == 1 else f"{len(SELECTED)} استرات
 for _k in SELECTED:
     st.caption(f"{_k}: " + STRATEGIES[_k][1].format(n=DON_N))
 st.caption("ممنوع الدخول يومي الاثنين والسبت (UTC).")
+_active = [n for n, on in (("Ichimoku", ICH_ON), (f"ADX>{ADX_MIN:.0f}", ADX_ON),
+                           ("Supertrend", ST_ON), ("Parabolic SAR", SAR_ON)) if on]
+if _active:
+    st.caption("🧮 الفلاتر المفعّلة (كلها يجب أن تتحقق): " + " + ".join(_active))
 if MAX_PER_COIN > 0:
     st.caption(f"🔒 لكل عملة: لا تُفتح صفقة جديدة إذا كان عدد المفتوحة {MAX_PER_COIN}، حتى تُغلق واحدة.")
 
 with st.spinner("جاري جلب البيانات... (أول تشغيل قد يستغرق دقيقة، وبعدها يصبح سريعًا)"):
     by_strategy, errors, last_candle, market = compute(
         tf, TIMEFRAMES[tf][1], ATR_SL, RR, ALLOW_SELL, SELECTED,
-        ADX_ON, ADX_MIN, CONF_ON, VOL_ON, VOL_MULT, TRAIL_ON, TRAIL_X, DON_N, COINS)
+        ADX_ON, ADX_MIN, CONF_ON, VOL_ON, VOL_MULT, TRAIL_ON, TRAIL_X, DON_N, COINS, ICH_ON, ST_ON, SAR_ON)
 
 render(tf, strategy, by_strategy, errors, last_candle, market)
