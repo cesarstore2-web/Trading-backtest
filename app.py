@@ -26,7 +26,7 @@ TIMEFRAMES = {
 }
 
 PAIRS = {
-    "NEAR": "NEARUSDT", "Injective": "INJUSDT", "Chainlink": "LINKUSDT",
+    "NEAR": "NEARUSDT", "Injective": "INJUSDT",
 }
 BASES = ["https://data-api.binance.vision", "https://api.binance.com"]
 AR_MONTHS = ["يناير", "فبراير", "مارس", "أبريل", "مايو", "يونيو",
@@ -98,8 +98,6 @@ def setting_bool(label, key, default):
 
 ATR_SL = setting("ATR SL:", "atr_sl", 10.0, min_value=0.1, max_value=30.0, step=0.1, format="%.2f")
 RR = setting("R : R :", "rr", 10.0, min_value=0.1, max_value=30.0, step=0.1, format="%.2f")
-HT_ON = setting_bool("فلتر HalfTrend: شراء فقط إذا كان HalfTrend صاعدًا", "ht_on", False)
-HT_AMP = int(setting("Amplitude لـ HalfTrend:", "ht_amp", 2, min_value=1, max_value=50, step=1))
 MAX_PER_COIN = int(setting("عدد الصفقات المسموح بها لكل عملة (مفتوحة معًا، 0 = بلا حد):", "max_per_coin", 0,
                            min_value=0, max_value=50, step=1))
 
@@ -107,7 +105,7 @@ MAX_PER_COIN = int(setting("عدد الصفقات المسموح بها لكل �
 if show:
     st.markdown("**إعدادات Donchian:**")
 DON_N = int(setting("فترة Donchian (عدد الشموع):", "don_n", 2, min_value=2, max_value=200, step=1))
-CONF_ON = setting_bool("تأكيد الاختراق: شمعة ثانية تغلق فوق المستوى", "conf_on", False)
+CONF_ON = setting_bool("تأكيد الاختراق: شمعة ثانية تغلق فوق المستوى", "conf_on", True)
 
 # ── الاستراتيجيات (مربعات ظاهرة دائمًا) ──
 st.markdown("**الاستراتيجيات (فعّل واحدة أو أكثر):**")
@@ -127,14 +125,6 @@ COINS = tuple(k for j, k in enumerate(PAIRS)
 if not COINS:
     st.markdown('<div class="info">فعّل عملة واحدة على الأقل.</div>', unsafe_allow_html=True)
     st.stop()
-
-# ── الفلاتر (مربعات ظاهرة دائمًا) ──
-st.markdown("**الفلاتر:**")
-VWAP_ON = st.checkbox("فلتر VWAP: شراء فقط إذا كان السعر فوق VWAP", value=False, key="vwap_on")
-MA_ON = st.checkbox("فلتر المتوسط: شراء فقط إذا كان السعر فوق المتوسط", value=False, key="ma_on_box")
-_mc1, _mc2 = st.columns(2)
-MA_TYPE = _mc1.selectbox("نوع المتوسط", ["EMA", "SMA", "WMA"], index=0, key="ma_type")
-MA_LEN = int(_mc2.number_input("رقم المتوسط (الفترة)", min_value=2, max_value=500, value=200, step=1, key="ma_len"))
 
 # ثوابت معطّلة (حُذفت من الواجهة)
 ALLOW_SELL = False
@@ -222,25 +212,6 @@ def wma(s, n):
     return s.rolling(n).apply(lambda x: np.dot(x, w) / w.sum(), raw=True)
 
 
-def ma_calc(s, kind, n):
-    """متوسط يختاره المستخدم: EMA / SMA / WMA."""
-    if kind == "EMA":
-        return ema(s, n)
-    if kind == "WMA":
-        return wma(s, n)
-    return s.rolling(n).mean()
-
-
-def vwap_calc(df, mins):
-    """VWAP يُعاد ضبطه كل يوم UTC (وكل أسبوع إذا كان الفريم يوميًا)."""
-    tp = (df["high"] + df["low"] + df["close"]) / 3
-    t = df["time"].dt.tz_localize(None)
-    key = t.dt.to_period("W") if mins >= 1440 else t.dt.floor("D")
-    cum_pv = (tp * df["vol"]).groupby(key).cumsum()
-    cum_v = df["vol"].groupby(key).cumsum()
-    return (cum_pv / cum_v.replace(0, np.nan)).values
-
-
 def strat_htf_cross(df, sym, interval, mins, fast, slow, kind):
     """إشارة شراء عند تقاطع صاعد (وبيع عند تقاطع هابط) على فريم 1H/1D.
     الدخول عند إغلاق أول شمعة من الفريم الحالي تُغلق عند/بعد إغلاق شمعة التقاطع (بدون نظر للمستقبل)."""
@@ -260,31 +231,6 @@ def strat_htf_cross(df, sym, interval, mins, fast, slow, kind):
         m[idx[idx < n]] = True
         out.append(m)
     return to_signals(df, out[0], out[1])
-
-
-def halftrend_dir(df, amp=2):
-    """HalfTrend (everget): 0 = صاعد، 1 = هابط."""
-    h, l, c = df["high"].values, df["low"].values, df["close"].values
-    hp = df["high"].rolling(amp).max().values
-    lp = df["low"].rolling(amp).min().values
-    hma = df["high"].rolling(amp).mean().values
-    lma = df["low"].rolling(amp).mean().values
-    n = len(c)
-    trend, cur, nxt = np.zeros(n, int), 0, 0
-    max_low = l[0]
-    min_high = h[0]
-    for i in range(amp, n):
-        pl, ph = l[i - 1], h[i - 1]
-        if nxt == 1:
-            max_low = max(lp[i], max_low)
-            if hma[i] < max_low and c[i] < pl:
-                cur, nxt, min_high = 1, 0, hp[i]
-        else:
-            min_high = min(hp[i], min_high)
-            if lma[i] > min_high and c[i] > ph:
-                cur, nxt, max_low = 0, 1, lp[i]
-        trend[i] = cur
-    return trend
 
 
 def atr_sma(df, n):
@@ -405,10 +351,6 @@ def simulate(df, sigs, atr, sl_mult, rr, risk_usd, allow_sell, name, trend=None,
         if opts and flags is not None:
             if opts["adx_on"] and not flags["adx"][i] > opts["adx_min"]:
                 continue
-            if opts["ma_on"] and not ((e > flags["ma"][i]) if s["side"] == "BUY" else (e < flags["ma"][i])):
-                continue
-            if opts["vwap_on"] and not ((e > flags["vwap"][i]) if s["side"] == "BUY" else (e < flags["vwap"][i])):
-                continue
             if opts["vol_on"] and not flags["volr"][i] >= opts["vol_mult"]:
                 continue
         risk = atr.iloc[i] * sl_mult
@@ -438,8 +380,7 @@ def simulate(df, sigs, atr, sl_mult, rr, risk_usd, allow_sell, name, trend=None,
             pnl = risk_usd * move / risk
         out.append({"name": name, "side": s["side"], "time": s["time"], "entry": e,
                     "sl": sl, "tp": tp, "status": status, "exit": exit_time,
-                    "pnl": pnl, "fresh": i == n - 1,
-                    "ht_up": True if flags is None else bool(flags["ht"][i])})
+                    "pnl": pnl, "fresh": i == n - 1})
     return out
 
 
@@ -455,11 +396,11 @@ def month_stats(df):
 
 
 @st.cache_data(ttl=600, show_spinner=False)
-def compute(interval, mins, atr_sl, rr, allow_sell, ht_amp, names,
-            adx_on, adx_min, ma_on, conf_on, vol_on, vol_mult, trail_on, trail_x, don_n, coins, vwap_on, ma_type, ma_len):
+def compute(interval, mins, atr_sl, rr, allow_sell, names,
+            adx_on, adx_min, conf_on, vol_on, vol_mult, trail_on, trail_x, don_n, coins):
     """يحسب كل الاستراتيجيات للعملات المختارة بالتوازي. النتيجة تُخزَّن 10 دقائق."""
-    opts = {"adx_on": adx_on, "adx_min": adx_min, "ma_on": ma_on, "vol_on": vol_on,
-            "vol_mult": vol_mult, "trail_on": trail_on, "trail_x": trail_x, "vwap_on": vwap_on}
+    opts = {"adx_on": adx_on, "adx_min": adx_min, "vol_on": vol_on,
+            "vol_mult": vol_mult, "trail_on": trail_on, "trail_x": trail_x}
 
     def work(item):
         name, sym = item
@@ -467,10 +408,7 @@ def compute(interval, mins, atr_sl, rr, allow_sell, ht_amp, names,
             df = load_symbol(sym, interval, mins)
             atr = atr_sma(df, ATR_LEN)
             vavg = df["vol"].rolling(20).mean().values
-            flags = {"ht": halftrend_dir(df, ht_amp) == 0,
-                     "adx": adx_wilder(df),
-                     "ma": ma_calc(df["close"], ma_type, ma_len).values,
-                     "vwap": vwap_calc(df, mins),
+            flags = {"adx": adx_wilder(df),
                      "volr": df["vol"].values / vavg}
             res = {}
             for sname in names:
@@ -749,14 +687,6 @@ def render_sizing(base_trades, now, mins):
                "للصفقات المغلقة بعد الفلاتر الحالية.")
 
 
-def apply_dir(trades, ht_on):
-    """HalfTrend: شراء فقط إذا كان صاعدًا، وبيع فقط إذا كان هابطًا."""
-    if not ht_on:
-        return trades
-    return [t for t in trades
-            if (t["side"] == "BUY" and t["ht_up"]) or (t["side"] == "SELL" and not t["ht_up"])]
-
-
 def apply_max_per_coin(trades, n):
     """الحد الأقصى لعدد الصفقات المفتوحة معًا لكل عملة. الإشارة التي تأتي والعدد ممتلئ تُتجاهل.
     n = 0: بلا حد. n = 1: صفقة واحدة فقط لكل عملة في كل وقت."""
@@ -783,51 +713,11 @@ def apply_max_per_coin(trades, n):
     return taken
 
 
-def halves(trades, now):
-    """نتائج نصفي السنة (يناير–يونيو / يوليو–ديسمبر) للصفقات المغلقة."""
-    T = pd.DataFrame(trades)
-    r = {"n": 0, "w": 0, "l": 0, "h1": 0.0, "h2": 0.0, "n1": 0, "n2": 0}
-    if T.empty:
-        return r
-    c = T[T["status"] != "OPEN"]
-    c = c[c["exit"].dt.year == now.year]
-    for half, mask in ((1, c["exit"].dt.month <= 6), (2, c["exit"].dt.month > 6)):
-        g = c[mask]
-        r[f"h{half}"] = float(g["pnl"].sum())
-        r[f"n{half}"] = len(g)
-    r["n"] = len(c)
-    r["w"], r["l"] = int((c["status"] == "TP").sum()), int((c["status"] == "SL").sum())
-    return r
-
-
-def render_filters(raw, now):
-    st.markdown("## ⚖️ فلتر HalfTrend: معه وبدونه")
-    base, h = halves(raw, now), halves(apply_dir(raw, True), now)
-    rows = ""
-    for label, x in (("بدون فلتر", base), ("HalfTrend", h)):
-        wr = x["w"] / (x["w"] + x["l"]) * 100 if (x["w"] + x["l"]) else 0.0
-        badge = ""
-        if x is h:
-            checks = []
-            if base["n1"]:
-                checks.append(h["h1"] > base["h1"])
-            if base["n2"]:
-                checks.append(h["h2"] > base["h2"])
-            badge = ("✅ تحسّن في النصفين" if checks and all(checks) else
-                     "❌ لم يتحسّن" if not any(checks) else "⚠️ تحسّن في نصف واحد")
-        rows += (f'<div class="mrow"><span><b>{label}</b> {badge}<br>'
-                 f'<small>{x["n"]} صفقة — نجاح {wr:.1f}% — يناير–يونيو {money(x["h1"])} / '
-                 f'يوليو–ديسمبر {money(x["h2"])}</small></span>'
-                 f'<b class="{cls(x["h1"] + x["h2"])}">{money(x["h1"] + x["h2"])}</b></div>')
-    st.markdown(rows, unsafe_allow_html=True)
-    st.caption("اعتمد الفلتر فقط إذا ظهرت ✅ في النصفين معًا. الفلتر يقلّل عدد الصفقات، فقد يحذف الرابحة مع الخاسرة.")
-
-
 def render_compare(by_strategy, now):
     st.markdown("## 🧪 مقارنة الاستراتيجيات المفعّلة")
     rows = ""
     for k, tr in by_strategy.items():
-        S = summarize(apply_max_per_coin(apply_dir(scale_trades(tr, SIZE_NOTIONAL, TRADE_USD), HT_ON), MAX_PER_COIN), now)
+        S = summarize(apply_max_per_coin(scale_trades(tr, SIZE_NOTIONAL, TRADE_USD), MAX_PER_COIN), now)
         tot, cnt = S["realized"] + S["floating"], S["wins"] + S["losses"]
         wr = S["wins"] / cnt * 100 if cnt else 0.0
         rows += (f'<div class="mrow"><span><b>{k}</b><br><small>{cnt} صفقة مغلقة — نجاح {wr:.1f}% — '
@@ -849,7 +739,7 @@ def render(interval, strategy, by_strategy, errors, last_candle, market):
                 seen.add(key)
                 raw_base.append(t)
     raw = scale_trades(raw_base, SIZE_NOTIONAL, TRADE_USD)
-    trades = apply_max_per_coin(apply_dir(raw, HT_ON), MAX_PER_COIN)
+    trades = apply_max_per_coin(raw, MAX_PER_COIN)
     S = summarize(trades, now)
     size_txt = (f"رأس مال ${TRADE_USD:,.0f} لكل صفقة" if SIZE_NOTIONAL
                 else f"مخاطرة ${TRADE_USD:,.0f} لكل صفقة")
@@ -925,27 +815,22 @@ def render(interval, strategy, by_strategy, errors, last_candle, market):
 
     render_compare(by_strategy, now)
     render_sizing(raw_base, now, mins)
-    render_filters(raw, now)
     render_analysis(T, now, RR)
     render_diagnosis(T, now, mins, RR, monthly, market)
 
 
-tf = st.radio("الفريم", list(TIMEFRAMES), index=list(TIMEFRAMES).index("1h"),
+tf = st.radio("الفريم", list(TIMEFRAMES), index=list(TIMEFRAMES).index("4h"),
               format_func=lambda k: TIMEFRAMES[k][0], horizontal=True, label_visibility="collapsed")
 strategy = SELECTED[0] if len(SELECTED) == 1 else f"{len(SELECTED)} استراتيجيات"
 for _k in SELECTED:
     st.caption(f"{_k}: " + STRATEGIES[_k][1].format(n=DON_N))
 st.caption("ممنوع الدخول يومي الاثنين والسبت (UTC).")
-if VWAP_ON:
-    st.caption("📊 فلتر VWAP مفعّل (يُعاد ضبطه يوميًا UTC، وأسبوعيًا على فريم اليوم).")
-if MA_ON:
-    st.caption(f"📈 فلتر المتوسط مفعّل: {MA_TYPE} {MA_LEN}.")
 if MAX_PER_COIN > 0:
     st.caption(f"🔒 لكل عملة: لا تُفتح صفقة جديدة إذا كان عدد المفتوحة {MAX_PER_COIN}، حتى تُغلق واحدة.")
 
 with st.spinner("جاري جلب البيانات... (أول تشغيل قد يستغرق دقيقة، وبعدها يصبح سريعًا)"):
     by_strategy, errors, last_candle, market = compute(
-        tf, TIMEFRAMES[tf][1], ATR_SL, RR, ALLOW_SELL, HT_AMP, SELECTED,
-        ADX_ON, ADX_MIN, MA_ON, CONF_ON, VOL_ON, VOL_MULT, TRAIL_ON, TRAIL_X, DON_N, COINS, VWAP_ON, MA_TYPE, MA_LEN)
+        tf, TIMEFRAMES[tf][1], ATR_SL, RR, ALLOW_SELL, SELECTED,
+        ADX_ON, ADX_MIN, CONF_ON, VOL_ON, VOL_MULT, TRAIL_ON, TRAIL_X, DON_N, COINS)
 
 render(tf, strategy, by_strategy, errors, last_candle, market)
