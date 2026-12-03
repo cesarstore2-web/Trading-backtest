@@ -107,13 +107,15 @@ if show:
     st.markdown("**إعدادات Donchian:**")
 DON_N = int(setting("فترة Donchian (عدد الشموع):", "don_n", 2, min_value=2, max_value=200, step=1))
 CONF_ON = setting_bool("تأكيد الاختراق: شمعة ثانية تغلق فوق المستوى", "conf_on", True)
+FVG_EQL = setting_bool("FVG: اشتراط كسح سيولة EQL (قيعان متساوية) قبل الدخول", "fvg_eql", True)
 
 # ── الاستراتيجيات (مربعات ظاهرة دائمًا) ──
 st.markdown("**الاستراتيجيات (فعّل واحدة أو أكثر):**")
-STRAT_NAMES = ["Donchian Breakout", "EMA2 × WMA20 — 1H", "EMA4 × EMA24 — 1H"]
+FVG_NAME = "FVG + EQL (Smart Money)"
+STRAT_NAMES = ["Donchian Breakout", "EMA2 × WMA20 — 1H", "EMA4 × EMA24 — 1H", FVG_NAME]
 _cols = st.columns(2)
 SELECTED = tuple(k for j, k in enumerate(STRAT_NAMES)
-                 if _cols[j % 2].checkbox(k, value=True, key=f"s_{j}"))
+                 if _cols[j % 2].checkbox(k, value=(k != FVG_NAME), key=f"s_{j}"))
 if not SELECTED:
     st.markdown('<div class="info">فعّل استراتيجية واحدة على الأقل.</div>', unsafe_allow_html=True)
     st.stop()
@@ -347,14 +349,48 @@ def strat_donchian(df, n=20, confirm=False):
     return to_signals(df, buy, sell)
 
 
+def strat_fvg(df, eql_required=True, fvg_max_age=50, eql_max_age=60, eql_tol=0.2):
+    """Smart Money: شراء عند عودة السعر إلى فجوة FVG صاعدة بعد كسح قيعان متساوية EQL.
+    - FVG صاعدة: قمة الشمعة 1 أقل من قاع الشمعة 3 (المنطقة بينهما).
+    - EQL: قاعان محوريان (2 يمين/2 يسار) متقاربان (فرق ≤ 0.2 ATR)؛ الكسح = نزول القاع تحت المستوى.
+    - الدخول: شمعة صاعدة تلمس الفجوة وتغلق فوق قاعها (وبعد الكسح إن كان مطلوبًا).
+    - بلا نظر للمستقبل: كل شيء يُحسب بإغلاق الشمعة الحالية."""
+    o, h, l, c = (df[k].values for k in ("open", "high", "low", "close"))
+    atr = atr_sma(df, ATR_LEN).values
+    n = len(c)
+    buy = np.zeros(n, bool)
+    zones, levels, pivots = [], [], []  # zones: [bottom, top, born]، levels: [level, born]
+    for i in range(2, n):
+        p = i - 2  # تأكيد قاع محوري عند الشمعة i
+        if p >= 2 and l[p] < min(l[p - 2], l[p - 1], l[p + 1], l[p + 2]):
+            for q in pivots:
+                if p - q <= eql_max_age and abs(l[p] - l[q]) <= eql_tol * atr[i]:
+                    levels.append([min(l[p], l[q]), i])
+            pivots = [q for q in pivots if p - q <= eql_max_age] + [p]
+        zones = [z for z in zones if i - z[2] <= fvg_max_age and c[i - 1] >= z[0]]
+        levels = [v for v in levels if i - v[1] <= eql_max_age]
+        for z in list(zones):  # دخول: لمس الفجوة + إغلاق صاعد فوق قاعها
+            if l[i] <= z[1] and c[i] > z[0] and c[i] > o[i]:
+                swept = [v for v in levels if l[i] < v[0] < c[i]]
+                if swept or not eql_required:
+                    buy[i] = True
+                    zones.remove(z)
+                    levels = [v for v in levels if v not in swept]
+        if l[i] > h[i - 2] and (l[i] - h[i - 2]) >= 0.1 * atr[i]:  # فجوة جديدة (للشموع اللاحقة)
+            zones.append([h[i - 2], l[i], i])
+    return to_signals(df, buy, np.zeros(n, bool))
+
+
 _CROSS_DESC = "شراء عند تقاطع {a} صاعدًا (إغلاق شمعة {tf})، وبيع عند التقاطع الهابط."
 STRATEGIES = {
-    "Donchian Breakout": (lambda df, sym, n, c: strat_donchian(df, n, c),
+    "Donchian Breakout": (lambda df, sym, n, c, e: strat_donchian(df, n, c),
                           "شراء عند إغلاق فوق أعلى قمة لآخر {n} شمعة (اختراق)، وبيع عند الإغلاق تحت أدنى قاع."),
-    "EMA2 × WMA20 — 1H": (lambda df, sym, n, c: strat_htf_cross(df, sym, "1h", 60, 2, 20, "wma"),
+    "EMA2 × WMA20 — 1H": (lambda df, sym, n, c, e: strat_htf_cross(df, sym, "1h", 60, 2, 20, "wma"),
                           _CROSS_DESC.format(a="EMA2 فوق WMA20", tf="1H")),
-    "EMA4 × EMA24 — 1H": (lambda df, sym, n, c: strat_htf_cross(df, sym, "1h", 60, 4, 24, "ema"),
+    "EMA4 × EMA24 — 1H": (lambda df, sym, n, c, e: strat_htf_cross(df, sym, "1h", 60, 4, 24, "ema"),
                           _CROSS_DESC.format(a="EMA4 فوق EMA24", tf="1H")),
+    FVG_NAME: (lambda df, sym, n, c, e: strat_fvg(df, e),
+               "شراء عند عودة السعر إلى فجوة FVG صاعدة (بعد كسح قيعان متساوية EQL) بإغلاق صاعد فوق قاع الفجوة."),
 }
 
 
@@ -469,7 +505,7 @@ def month_stats(df):
 
 @st.cache_data(ttl=600, show_spinner=False)
 def compute(interval, mins, atr_sl, rr, allow_sell, names,
-            adx_on, adx_min, conf_on, vol_on, vol_mult, trail_on, trail_x, don_n, coins, ich_on, st_on, sar_on):
+            adx_on, adx_min, conf_on, vol_on, vol_mult, trail_on, trail_x, don_n, coins, ich_on, st_on, sar_on, fvg_eql):
     """يحسب كل الاستراتيجيات للعملات المختارة بالتوازي. النتيجة تُخزَّن 10 دقائق."""
     opts = {"adx_on": adx_on, "adx_min": adx_min, "vol_on": vol_on,
             "vol_mult": vol_mult, "trail_on": trail_on, "trail_x": trail_x,
@@ -492,7 +528,7 @@ def compute(interval, mins, atr_sl, rr, allow_sell, names,
             res = {}
             for sname in names:
                 fn = STRATEGIES[sname][0]
-                tr = simulate(df, fn(df, sym, don_n, conf_on), atr, atr_sl, rr, RISK_USD,
+                tr = simulate(df, fn(df, sym, don_n, conf_on, fvg_eql), atr, atr_sl, rr, RISK_USD,
                               allow_sell, name, None, flags, opts)
                 for t in tr:
                     t["strat"] = sname
@@ -921,6 +957,6 @@ if MAX_PER_COIN > 0:
 with st.spinner("جاري جلب البيانات... (أول تشغيل قد يستغرق دقيقة، وبعدها يصبح سريعًا)"):
     by_strategy, errors, last_candle, market = compute(
         tf, TIMEFRAMES[tf][1], ATR_SL, RR, ALLOW_SELL, SELECTED,
-        ADX_ON, ADX_MIN, CONF_ON, VOL_ON, VOL_MULT, TRAIL_ON, TRAIL_X, DON_N, COINS, ICH_ON, ST_ON, SAR_ON)
+        ADX_ON, ADX_MIN, CONF_ON, VOL_ON, VOL_MULT, TRAIL_ON, TRAIL_X, DON_N, COINS, ICH_ON, ST_ON, SAR_ON, FVG_EQL)
 
 render(tf, strategy, by_strategy, errors, last_candle, market)
