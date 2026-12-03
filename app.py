@@ -96,7 +96,9 @@ def setting_bool(label, key, default):
     return v
 
 
-ATR_SL = setting("ATR SL:", "atr_sl", 10.0, min_value=0.1, max_value=30.0, step=0.1, format="%.2f")
+ATR_ON = setting_bool("تفعيل ATR SL (إن أُلغي: الوقف تحت قاع شمعة الدخول)", "atr_on", True)
+ATR_SL = setting("ATR SL (0 = معطّل):", "atr_sl", 10.0, min_value=0.0, max_value=30.0, step=0.1, format="%.2f")
+ATR_EFF = float(ATR_SL) if (ATR_ON and ATR_SL > 0) else 0.0  # 0 = وقف هيكلي بدل ATR
 RR = setting("R : R :", "rr", 10.0, min_value=0.1, max_value=30.0, step=0.1, format="%.2f")
 ADX_MIN = float(setting("حد ADX الأدنى (أقل منه = سوق عرضي):", "adx_min", 25.0, min_value=5.0, max_value=60.0, step=1.0, format="%.0f"))
 MAX_PER_COIN = int(setting("عدد الصفقات المسموح بها لكل عملة (مفتوحة معًا، 0 = بلا حد):", "max_per_coin", 0,
@@ -461,7 +463,11 @@ def simulate(df, sigs, atr, sl_mult, rr, risk_usd, allow_sell, name, trend=None,
                 continue
             if opts["sar_on"] and not (flags["sar_up"][i] if buy_side else not flags["sar_up"][i]):
                 continue
-        risk = atr.iloc[i] * sl_mult
+        if sl_mult > 0:
+            risk = atr.iloc[i] * sl_mult
+        else:  # ATR SL معطّل: الوقف عند طرف شمعة الدخول (قاعها للشراء/قمتها للبيع)، بحد أدنى 0.1 ATR
+            risk = (e - l[i]) if s["side"] == "BUY" else (h[i] - e)
+            risk = max(risk, 0.1 * atr.iloc[i])
         if not np.isfinite(risk) or risk <= 0:
             continue
         buy = s["side"] == "BUY"
@@ -947,6 +953,7 @@ strategy = SELECTED[0] if len(SELECTED) == 1 else f"{len(SELECTED)} استرات
 for _k in SELECTED:
     st.caption(f"{_k}: " + STRATEGIES[_k][1].format(n=DON_N))
 st.caption("ممنوع الدخول يومي الاثنين والسبت (UTC).")
+st.caption(f"🛑 الوقف: ATR × {ATR_EFF:g}" if ATR_EFF > 0 else "🛑 الوقف: تحت قاع شمعة الدخول (ATR SL معطّل)")
 _active = [n for n, on in (("Ichimoku", ICH_ON), (f"ADX>{ADX_MIN:.0f}", ADX_ON),
                            ("Supertrend", ST_ON), ("Parabolic SAR", SAR_ON)) if on]
 if _active:
@@ -956,7 +963,7 @@ if MAX_PER_COIN > 0:
 
 with st.spinner("جاري جلب البيانات... (أول تشغيل قد يستغرق دقيقة، وبعدها يصبح سريعًا)"):
     by_strategy, errors, last_candle, market = compute(
-        tf, TIMEFRAMES[tf][1], ATR_SL, RR, ALLOW_SELL, SELECTED,
+        tf, TIMEFRAMES[tf][1], ATR_EFF, RR, ALLOW_SELL, SELECTED,
         ADX_ON, ADX_MIN, CONF_ON, VOL_ON, VOL_MULT, TRAIL_ON, TRAIL_X, DON_N, COINS, ICH_ON, ST_ON, SAR_ON, FVG_EQL)
 
 render(tf, strategy, by_strategy, errors, last_candle, market)
