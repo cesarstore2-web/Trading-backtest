@@ -138,6 +138,7 @@ ICH_ON = _fc[0].checkbox("Ichimoku Cloud — السعر فوق السحابة", 
 ADX_ON = _fc[1].checkbox("ADX — الاتجاه قوي (فلترة السوق العرضي)", value=False, key="f_adx")
 ST_ON = _fc[0].checkbox("Supertrend — الاتجاه صاعد", value=False, key="f_st")
 SAR_ON = _fc[1].checkbox("Parabolic SAR — النقاط تحت السعر", value=False, key="f_sar")
+CYCLE_ON = _fc[0].checkbox("دورة الأربع سنوات — شراء فقط في الأشهر الصاعدة بالسنوات المماثلة", value=False, key="f_cycle")
 
 # ثوابت معطّلة (حُذفت من الواجهة)
 ALLOW_SELL = False
@@ -212,6 +213,33 @@ def load_symbol(symbol, interval, mins, warm_days=16):
     df = df.copy()
     df["time"] = pd.to_datetime(df["ot"], unit="ms", utc=True)
     return df[["time", "open", "high", "low", "close", "vol", "tb"]]
+
+
+@st.cache_data(ttl=86400, show_spinner=False)
+def cycle_allowed(year):
+    """فلتر دورة الأربع سنوات: السنوات المماثلة = نفس موقع السنة في دورة البيتكوين (year-4، year-8 ...).
+    لكل شهر تقويمي نحسب متوسط عائد BTC الشهري في هذه السنوات؛ الشهر 'مسموح للشراء' إذا كان المتوسط موجبًا.
+    (بيانات Binance تبدأ في أغسطس 2017، فأقدم سنة مماثلة كاملة هي 2018.)"""
+    rows, nxt = [], int(datetime(2017, 8, 1, tzinfo=timezone.utc).timestamp() * 1000)
+    while True:
+        data = _get("/api/v3/klines", {"symbol": "BTCUSDT", "interval": "1M", "startTime": nxt, "limit": 1000})
+        if not data:
+            break
+        rows += data
+        nxt = data[-1][0] + 1
+        if len(data) < 1000:
+            break
+    df = _rows_to_df(rows)
+    t = pd.to_datetime(df["ot"], unit="ms", utc=True)
+    df["y"], df["m"] = t.dt.year, t.dt.month
+    df["ret"] = df["close"] / df["open"] - 1
+    analogs = [y for y in range(year - 4, 2017, -4) if y >= 2018]
+    sel = df[df["y"].isin(analogs)]
+    if sel.empty:
+        return None
+    mean_ret = sel.groupby("m")["ret"].mean()
+    allowed = tuple(int(m) for m in range(1, 13) if m in mean_ret.index and mean_ret[m] > 0)
+    return allowed, analogs, {int(m): float(v) for m, v in mean_ret.items()}
 
 
 # ───────────────────── مؤشرات مساعدة ─────────────────────
@@ -457,6 +485,8 @@ def simulate(df, sigs, atr, sl_mult, rr, risk_usd, allow_sell, name, trend=None,
             if opts["vol_on"] and not flags["volr"][i] >= opts["vol_mult"]:
                 continue
             buy_side = s["side"] == "BUY"
+            if opts["cycle"] is not None and (((s["time"] + step).month in opts["cycle"]) != buy_side):
+                continue
             if opts["ich_on"] and not (flags["ich_up"][i] if buy_side else flags["ich_dn"][i]):
                 continue
             if opts["st_on"] and not (flags["st_up"][i] if buy_side else not flags["st_up"][i]):
@@ -511,11 +541,12 @@ def month_stats(df):
 
 @st.cache_data(ttl=600, show_spinner=False)
 def compute(interval, mins, atr_sl, rr, allow_sell, names,
-            adx_on, adx_min, conf_on, vol_on, vol_mult, trail_on, trail_x, don_n, coins, ich_on, st_on, sar_on, fvg_eql):
+            adx_on, adx_min, conf_on, vol_on, vol_mult, trail_on, trail_x, don_n, coins, ich_on, st_on, sar_on, fvg_eql, cycle_months):
     """يحسب كل الاستراتيجيات للعملات المختارة بالتوازي. النتيجة تُخزَّن 10 دقائق."""
     opts = {"adx_on": adx_on, "adx_min": adx_min, "vol_on": vol_on,
             "vol_mult": vol_mult, "trail_on": trail_on, "trail_x": trail_x,
-            "ich_on": ich_on, "st_on": st_on, "sar_on": sar_on}
+            "ich_on": ich_on, "st_on": st_on, "sar_on": sar_on,
+            "cycle": None if cycle_months is None else frozenset(cycle_months)}
 
     def work(item):
         name, sym = item
@@ -954,8 +985,23 @@ for _k in SELECTED:
     st.caption(f"{_k}: " + STRATEGIES[_k][1].format(n=DON_N))
 st.caption("ممنوع الدخول يومي الاثنين والسبت (UTC).")
 st.caption(f"🛑 الوقف: ATR × {ATR_EFF:g}" if ATR_EFF > 0 else "🛑 الوقف: تحت قاع شمعة الدخول (ATR SL معطّل)")
+CYCLE_MONTHS = None
+if CYCLE_ON:
+    try:
+        _ci = cycle_allowed(_NOW.year)
+    except Exception as _e:  # noqa: BLE001
+        _ci = None
+        st.markdown('<div class="warn">تعذّر جلب بيانات BTC الشهرية لفلتر الدورة؛ الفلتر معطّل.</div>',
+                    unsafe_allow_html=True)
+    if _ci is None:
+        CYCLE_ON = False
+    else:
+        CYCLE_MONTHS, _an, _mr = _ci
+        st.caption(f"🔄 دورة الأربع سنوات (السنوات المماثلة: {'، '.join(map(str, _an))}) — الأشهر المسموح فيها بالشراء: "
+                   + ("، ".join(AR_MONTHS[m - 1] for m in CYCLE_MONTHS) or "لا شيء")
+                   + ". العيّنة صغيرة جدًا (سنة أو سنتان)، فاعتبره فلتر بحث لا دليلًا.")
 _active = [n for n, on in (("Ichimoku", ICH_ON), (f"ADX>{ADX_MIN:.0f}", ADX_ON),
-                           ("Supertrend", ST_ON), ("Parabolic SAR", SAR_ON)) if on]
+                           ("Supertrend", ST_ON), ("Parabolic SAR", SAR_ON), ("دورة 4 سنوات", CYCLE_ON)) if on]
 if _active:
     st.caption("🧮 الفلاتر المفعّلة (كلها يجب أن تتحقق): " + " + ".join(_active))
 if MAX_PER_COIN > 0:
@@ -964,6 +1010,6 @@ if MAX_PER_COIN > 0:
 with st.spinner("جاري جلب البيانات... (أول تشغيل قد يستغرق دقيقة، وبعدها يصبح سريعًا)"):
     by_strategy, errors, last_candle, market = compute(
         tf, TIMEFRAMES[tf][1], ATR_EFF, RR, ALLOW_SELL, SELECTED,
-        ADX_ON, ADX_MIN, CONF_ON, VOL_ON, VOL_MULT, TRAIL_ON, TRAIL_X, DON_N, COINS, ICH_ON, ST_ON, SAR_ON, FVG_EQL)
+        ADX_ON, ADX_MIN, CONF_ON, VOL_ON, VOL_MULT, TRAIL_ON, TRAIL_X, DON_N, COINS, ICH_ON, ST_ON, SAR_ON, FVG_EQL, CYCLE_MONTHS)
 
 render(tf, strategy, by_strategy, errors, last_candle, market)
